@@ -9,7 +9,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 PHRASES = {
     "kz": {
-        "voices": ["kk-KZ-AigulNeural", "kk-KZ-DauletNeural"],
+        "voices": ["kk-KZ-DauletNeural", "kk-KZ-DauletNeural"],  # только Даулет
         "great": "Керемет! Бәрі дұрыс!",
         "good": "Жарайсың!",
         "ok": "Жақсы! Жалғастыр!",

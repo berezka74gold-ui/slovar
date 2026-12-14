@@ -86,13 +86,14 @@ def write_words(lang, words):
 
 # Озвучка: два голоса по очереди (какой голос у слова — зависит от его номера-id).
 VOICES = {
-    "kk": ["kk-KZ-AigulNeural", "kk-KZ-DauletNeural"],
+    "kk": ["kk-KZ-DauletNeural"],  # женский голос (Айгуль) не понравился
     "en": ["en-US-JennyNeural", "en-US-GuyNeural"],
 }
 
 
 def voice_for(lang, wid):
-    return VOICES[lang][int(hashlib.sha1(wid.encode("utf-8")).hexdigest(), 16) % 2]
+    vs = VOICES[lang]
+    return vs[int(hashlib.sha1(wid.encode("utf-8")).hexdigest(), 16) % len(vs)]
 
 
 # Слово звучит два раза: сначала помедленнее, потом совсем медленно, между ними пауза.
