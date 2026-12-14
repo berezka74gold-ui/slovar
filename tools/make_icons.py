@@ -27,4 +27,5 @@ def icon(path, size, bg, text, bar, text_color="#ffffff"):
 for sz in (192, 512):
     icon(f"kz/icon-{sz}.png", sz, "#0a8fa8", "Қаз", "#fec50c")
     icon(f"en/icon-{sz}.png", sz, "#2b4aa8", "Eng", "#e8474c")
+    icon(f"biz/icon-{sz}.png", sz, "#1f3a5f", "BE", "#d4a72c")
 print("ok")

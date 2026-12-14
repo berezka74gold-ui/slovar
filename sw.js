@@ -1,6 +1,6 @@
 // Чтобы словарик открывался без интернета: файлы программы хранятся в телефоне
 // и тихо обновляются, когда интернет есть.
-const CACHE = 'slovarik-v6';
+const CACHE = 'slovarik-v7';
 const PRAISE = [];
 for (const d of ['kz', 'en']) for (const l of ['great', 'good', 'ok', 'try']) for (const i of [0, 1]) PRAISE.push('./' + d + '/praise/' + l + '_' + i + '.mp3');
 const FILES = [
@@ -18,6 +18,14 @@ const FILES = [
   './en/manifest.json',
   './en/icon-192.png',
   './en/icon-512.png',
+  './biz/',
+  './biz/index.html',
+  './biz/manifest.json',
+  './biz/biz.js',
+  './biz/biz.css',
+  './biz/qrcode.js',
+  './biz/icon-192.png',
+  './biz/icon-512.png',
 ];
 
 self.addEventListener('install', (e) => {
