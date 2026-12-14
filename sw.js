@@ -1,6 +1,6 @@
 // Чтобы словарик открывался без интернета: файлы программы хранятся в телефоне
 // и тихо обновляются, когда интернет есть.
-const CACHE = 'slovarik-v1';
+const CACHE = 'slovarik-v2';
 const FILES = [
   './',
   './index.html',
@@ -32,7 +32,11 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
+  const url = new URL(req.url);
+  if (req.method !== 'GET' || url.origin !== location.origin) return;
+  // Список слов не трогаем: он всегда берётся свежим из интернета,
+  // а без интернета словарик учит слова, уже сохранённые в телефоне.
+  if (url.pathname.endsWith('/words.json')) return;
   e.respondWith(
     caches.match(req, { ignoreSearch: true }).then((hit) => {
       const net = fetch(req)

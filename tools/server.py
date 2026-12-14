@@ -1,0 +1,156 @@
+# «Ввод слов»: маленький сервер на этом компьютере.
+# Показывает словарик в браузере (http://localhost:8770/), сохраняет слова
+# в kz/words.json и en/words.json, а по кнопке «Отправить на телефон» — на GitHub.
+import json
+import os
+import subprocess
+import sys
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PORT = 8770
+FOLDER = {"kk": "kz", "en": "en"}
+NAME = {"kk": "каз", "en": "англ"}
+ALLOWED_ORIGINS = {f"http://localhost:{PORT}", f"http://127.0.0.1:{PORT}"}
+NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+
+def git(*args, timeout=90):
+    try:
+        r = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           creationflags=NO_WINDOW)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except Exception as e:  # git не найден, завис и т. п.
+        return 1, str(e)
+
+
+def words_path(lang):
+    return os.path.join(ROOT, FOLDER[lang], "words.json")
+
+
+def rel(lang):
+    return f"{FOLDER[lang]}/words.json"
+
+
+def has_remote():
+    code, out = git("remote")
+    return code == 0 and "origin" in out.split()
+
+
+def status():
+    remote = has_remote()
+    unpushed = 0
+    if remote:
+        code, out = git("rev-list", "--count", "origin/main..HEAD")
+        unpushed = int(out) if code == 0 and out.isdigit() else 1  # ещё ни разу не отправляли
+    res = {}
+    for lang in FOLDER:
+        code, out = git("status", "--porcelain", "--", rel(lang))
+        res[lang] = {"remote": remote, "dirty": bool(out.strip()) or unpushed > 0}
+    return res
+
+
+def clean_words(raw):
+    out, seen = [], set()
+    if not isinstance(raw, list):
+        raise ValueError("нет списка слов")
+    for x in raw:
+        if not isinstance(x, dict):
+            continue
+        wid, w, t = str(x.get("id", ""))[:40], str(x.get("w", "")).strip()[:200], str(x.get("t", "")).strip()[:200]
+        if not wid or not w or not t or wid in seen:
+            continue
+        seen.add(wid)
+        item = {"id": wid, "w": w, "t": t}
+        if x.get("audio"):
+            item["audio"] = str(x["audio"])[:200]
+        out.append(item)
+    return out
+
+
+def write_words(lang, words):
+    # Одно слово — одна строка: удобно смотреть историю изменений.
+    lines = ",\n".join("  " + json.dumps(x, ensure_ascii=False) for x in words)
+    text = '{"words": [\n' + lines + ("\n" if lines else "") + "]}\n"
+    path = words_path(lang)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def send(lang):
+    if not os.path.exists(words_path(lang)):
+        return False, "Слов ещё нет."
+    git("add", "--", rel(lang))
+    code, _ = git("diff", "--cached", "--quiet", "--", rel(lang))
+    if code != 0:
+        n = len(json.load(open(words_path(lang), encoding="utf-8"))["words"])
+        code, out = git("commit", "-m", f"Слова ({NAME[lang]}): {n}", "--", rel(lang))
+        if code != 0:
+            return False, out
+    if not has_remote():
+        return False, "GitHub ещё не подключён."
+    code, out = git("push", "-u", "origin", "main", timeout=180)
+    if code != 0:
+        return False, out
+    return True, "ok"
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *a, **k):
+        super().__init__(*a, directory=ROOT, **k)
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, obj, code=200):
+        b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if self.path.startswith("/api/status"):
+            return self.send_json(status())
+        if self.path.startswith("/tools/") or self.path.startswith("/.git"):
+            return self.send_error(404)
+        return super().do_GET()
+
+    def do_POST(self):
+        # Принимаем запросы только от самого словарика, не от чужих сайтов.
+        if self.headers.get("Origin") not in ALLOWED_ORIGINS:
+            return self.send_json({"ok": False, "msg": "чужой запрос"}, 403)
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            data = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            return self.send_json({"ok": False, "msg": "плохие данные"}, 400)
+        lang = data.get("lang")
+        if lang not in FOLDER:
+            return self.send_json({"ok": False, "msg": "неизвестный словарь"}, 400)
+        if self.path == "/api/save":
+            try:
+                write_words(lang, clean_words(data.get("words")))
+            except Exception as e:
+                return self.send_json({"ok": False, "msg": str(e)})
+            return self.send_json({"ok": True})
+        if self.path == "/api/send":
+            ok, msg = send(lang)
+            return self.send_json({"ok": ok, "msg": msg})
+        return self.send_json({"ok": False, "msg": "нет такой команды"}, 404)
+
+
+if __name__ == "__main__":
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError:
+        sys.exit(0)  # уже запущен — ничего не делаем
+    srv.serve_forever()

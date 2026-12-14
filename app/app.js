@@ -1,67 +1,63 @@
 // Словарик: общий код для казахского и английского словарей.
 // Настройки словаря задаются в window.SLOVAR в index.html папки kz/ или en/.
+//
+// Два режима:
+//  - на телефоне (и по ссылке ?view=child) — режим ребёнка: проверка и просмотр слов;
+//    слова сами берутся из words.json на GitHub, успехи хранятся в телефоне;
+//  - на компьютере (localhost, через «Ввод слов») — режим взрослого: ввод слов
+//    и кнопка «Отправить на телефон».
 (function () {
   'use strict';
 
   const C = window.SLOVAR;
   const $app = document.getElementById('app');
   const QUIZ_SIZE = 10;
+  const isLocal = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+  const EDITOR = isLocal && new URLSearchParams(location.search).get('view') !== 'child';
 
-  // ---------- Хранение слов (в телефоне) ----------
-  let words = loadWords();
-
-  function loadWords() {
-    try {
-      const d = JSON.parse(localStorage.getItem(C.storeKey) || '{}');
-      return Array.isArray(d.words) ? d.words : [];
-    } catch (e) {
-      return [];
-    }
+  // ---------- Мелочи ----------
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
-  function saveWords() {
-    localStorage.setItem(C.storeKey, JSON.stringify({ words }));
-    if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  let toastTimer = null;
+  function toast(msg) {
+    let el = document.getElementById('toast');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'toast';
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 3000);
+  }
+  function stars(box) {
+    const b = Math.max(0, Math.min(5, box || 0));
+    return '<span class="stars" title="Насколько выучено">' + '★'.repeat(b) + '<span class="dim">' + '★'.repeat(5 - b) + '</span></span>';
+  }
+  function wordsCountText(n) {
+    const m10 = n % 10, m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return n + ' слово';
+    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return n + ' слова';
+    return n + ' слов';
   }
   function newId() {
     return Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   }
-  function byId(id) {
-    return words.find((x) => x.id === id);
+  function header(title, back) {
+    return (
+      '<header>' +
+      (back ? '<button class="back" data-act="back" aria-label="Назад">←</button>' : '') +
+      '<h1>' + esc(title) + '</h1></header>'
+    );
   }
-
-  // ---------- Записи голоса (IndexedDB) ----------
-  let dbPromise = null;
-  function db() {
-    if (!dbPromise) {
-      dbPromise = new Promise((res, rej) => {
-        const r = indexedDB.open('slovar', 1);
-        r.onupgradeneeded = () => r.result.createObjectStore('audio');
-        r.onsuccess = () => res(r.result);
-        r.onerror = () => rej(r.error);
-      });
-    }
-    return dbPromise;
-  }
-  function audioKey(id) {
-    return C.lang + ':' + id;
-  }
-  async function audioGet(id) {
-    const d = await db();
-    return new Promise((res, rej) => {
-      const q = d.transaction('audio').objectStore('audio').get(audioKey(id));
-      q.onsuccess = () => res(q.result || null);
-      q.onerror = () => rej(q.error);
-    });
-  }
-  async function audioSet(id, blob) {
-    const d = await db();
-    return new Promise((res, rej) => {
-      const tx = d.transaction('audio', 'readwrite');
-      if (blob) tx.objectStore('audio').put(blob, audioKey(id));
-      else tx.objectStore('audio').delete(audioKey(id));
-      tx.oncomplete = () => res();
-      tx.onerror = () => rej(tx.error);
-    });
+  async function fetchServerWords() {
+    const r = await fetch('words.json?t=' + Date.now(), { cache: 'no-store' });
+    if (r.status === 404) return [];
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    return (d && Array.isArray(d.words) ? d.words : []).filter((y) => y && y.id && y.w && y.t);
   }
 
   // ---------- Голос ----------
@@ -97,17 +93,6 @@
     }
     if (hasTTS) speechSynthesis.cancel();
   }
-  function playBlob(blob) {
-    stopSound();
-    const url = URL.createObjectURL(blob);
-    const a = new Audio(url);
-    currentAudio = a;
-    a.onended = () => URL.revokeObjectURL(url);
-    return a.play().then(
-      () => true,
-      () => false
-    );
-  }
   function speakTTS(text) {
     if (!hasTTS || !text) return false;
     pickVoice();
@@ -120,76 +105,81 @@
     speechSynthesis.speak(u);
     return true;
   }
-  // Сначала своя запись, если её нет: голос телефона.
+  // Если у слова есть звуковой файл — играем его, иначе голос телефона.
   async function speakWord(wd) {
-    if (wd.hasAudio) {
+    if (wd.audio) {
+      stopSound();
+      const a = new Audio(wd.audio);
+      currentAudio = a;
       try {
-        const blob = await audioGet(wd.id);
-        if (blob && (await playBlob(blob))) return true;
+        await a.play();
+        return true;
       } catch (e) { /* пробуем голос телефона */ }
     }
     if (speakTTS(wd.w)) return true;
-    toast('Нет голоса для этого слова. Его можно записать в словаре.');
+    toast('На этом устройстве нет голоса (' + C.langName + ').');
     return false;
   }
-
   function voiceStatusHtml() {
     let txt;
     let cls = 'ok';
     if (!hasTTS) {
-      txt = 'Этот браузер не умеет говорить. Озвучка только по своим записям.';
+      txt = 'Этот браузер не умеет говорить.';
       cls = 'warn';
     } else if (voice) {
-      txt = '🔊 Голос телефона: ' + C.langName + ' есть';
+      txt = '🔊 Голос: ' + C.langName + ' есть';
     } else if (!voicesLoaded) {
-      txt = '🔊 Проверяю голос телефона…';
+      txt = '🔊 Проверяю голос…';
       cls = 'muted';
     } else {
-      txt = '⚠ На телефоне нет голоса (' + C.langName + '). Можно записать голос к словам.';
+      txt = '⚠ На этом устройстве нет голоса (' + C.langName + ').';
       cls = 'warn';
     }
     return '<div id="voice-status" class="voice ' + cls + '">' + txt + '</div>';
   }
 
-  // ---------- Мелочи ----------
-  function esc(s) {
-    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  }
-  let toastTimer = null;
-  function toast(msg) {
-    let el = document.getElementById('toast');
-    if (!el) {
-      el = document.createElement('div');
-      el.id = 'toast';
-      document.body.appendChild(el);
+  // =====================================================================
+  //  РЕЖИМ РЕБЁНКА
+  // =====================================================================
+  let words = [];
+
+  function loadWords() {
+    try {
+      const d = JSON.parse(localStorage.getItem(C.storeKey) || '{}');
+      return Array.isArray(d.words) ? d.words : [];
+    } catch (e) {
+      return [];
     }
-    el.textContent = msg;
-    el.classList.add('show');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('show'), 3000);
   }
-  function stars(box) {
-    const b = Math.max(0, Math.min(5, box || 0));
-    return '<span class="stars" title="Насколько выучено">' + '★'.repeat(b) + '<span class="dim">' + '★'.repeat(5 - b) + '</span></span>';
+  function saveWords() {
+    localStorage.setItem(C.storeKey, JSON.stringify({ words }));
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   }
-  function wordsCountText(n) {
-    const m10 = n % 10, m100 = n % 100;
-    if (m10 === 1 && m100 !== 11) return n + ' слово';
-    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return n + ' слова';
-    return n + ' слов';
-  }
-  function go(hash) {
-    if (location.hash === hash) render();
-    else location.hash = hash;
+  function byId(id) {
+    return words.find((x) => x.id === id);
   }
 
-  // ---------- Экраны ----------
-  function header(title, back) {
-    return (
-      '<header>' +
-      (back ? '<button class="back" data-act="back" aria-label="Назад">←</button>' : '') +
-      '<h1>' + esc(title) + '</h1></header>'
-    );
+  // Берём свежий список слов с GitHub; звёздочки (успехи) остаются из телефона.
+  async function syncWords() {
+    let server;
+    try {
+      server = await fetchServerWords();
+    } catch (e) {
+      return; // нет интернета — учим то, что уже есть
+    }
+    const old = {};
+    words.forEach((x) => (old[x.id] = x));
+    const next = server.map((y) => {
+      const o = old[y.id] || {};
+      return { id: y.id, w: y.w, t: y.t, audio: y.audio || '', box: o.box || 0, right: o.right || 0, wrong: o.wrong || 0, last: o.last || 0 };
+    });
+    if (JSON.stringify(next) === JSON.stringify(words)) return;
+    const added = next.filter((x) => !old[x.id]).length;
+    words = next;
+    saveWords();
+    if (added && old && Object.keys(old).length) toast('Новых слов: ' + added);
+    const h = location.hash.replace(/^#/, '');
+    if (h === '' || h === 'list') render();
   }
 
   function renderHome() {
@@ -200,10 +190,10 @@
       '<div class="count">' + (n ? 'В словаре ' + wordsCountText(n) : 'Словарь пока пустой') + '</div>' +
       (n
         ? '<button class="big main" data-act="quiz" data-dir="ru">▶ Проверка<small>русское → ' + esc(C.langNameShort) + '</small></button>' +
-          '<button class="big second" data-act="quiz" data-dir="fw">▶ Проверка<small>' + esc(C.langNameShort) + ' → русское</small></button>'
-        : '<p class="hint">Сначала добавьте слова, и тогда можно будет проверять.</p>') +
-      '<button class="big light" data-act="add">＋ Добавить слово</button>' +
-      '<button class="big light" data-act="list">📖 Словарь</button>' +
+          '<button class="big second" data-act="quiz" data-dir="fw">▶ Проверка<small>' + esc(C.langNameShort) + ' → русское</small></button>' +
+          '<button class="big light" data-act="list">📖 Все слова</button>'
+        : '<p class="hint">Слова появятся, когда взрослый добавит их на компьютере. Нужен интернет.</p>' +
+          '<button class="big light" data-act="refresh">🔄 Проверить новые слова</button>') +
       voiceStatusHtml() +
       '</main>';
   }
@@ -211,41 +201,22 @@
   let listFilter = '';
   function renderList() {
     $app.innerHTML =
-      header('Словарь', true) +
+      header('Все слова', true) +
       '<main class="list">' +
-      '<div class="row-tools">' +
-      '<button class="small main" data-act="add">＋ Добавить</button>' +
-      (words.length > 8 ? '<input id="search" type="search" placeholder="Поиск…" value="' + esc(listFilter) + '">' : '') +
-      '</div>' +
+      (words.length > 8 ? '<div class="row-tools"><input id="search" type="search" placeholder="Поиск…" value="' + esc(listFilter) + '"></div>' : '') +
       '<div id="list-items"></div>' +
-      '<div class="backup">' +
-      '<h2>Копия словаря</h2>' +
-      '<p class="hint">Слова хранятся только в этом телефоне. Время от времени сохраняйте копию в файл: если телефон сломается или поменяется, словарь можно будет загрузить обратно.</p>' +
-      '<button class="small light" data-act="export">💾 Сохранить копию</button>' +
-      '<button class="small light" data-act="import">📂 Загрузить из копии</button>' +
-      '<input id="import-file" type="file" accept=".json,application/json" hidden>' +
-      '</div>' +
-      voiceStatusHtml() +
       '</main>';
     renderListItems();
     const s = document.getElementById('search');
     if (s) s.addEventListener('input', () => { listFilter = s.value; renderListItems(); });
-    document.getElementById('import-file').addEventListener('change', onImportFile);
   }
   function renderListItems() {
     const box = document.getElementById('list-items');
     if (!box) return;
     const f = listFilter.trim().toLowerCase();
-    const items = words
-      .filter((x) => !f || x.w.toLowerCase().includes(f) || x.t.toLowerCase().includes(f))
-      .slice()
-      .reverse();
-    if (!words.length) {
-      box.innerHTML = '<p class="hint">Пока нет ни одного слова.</p>';
-      return;
-    }
+    const items = words.filter((x) => !f || x.w.toLowerCase().includes(f) || x.t.toLowerCase().includes(f));
     if (!items.length) {
-      box.innerHTML = '<p class="hint">Ничего не найдено.</p>';
+      box.innerHTML = '<p class="hint">' + (words.length ? 'Ничего не найдено.' : 'Пока нет ни одного слова.') + '</p>';
       return;
     }
     box.innerHTML = items
@@ -253,213 +224,10 @@
         (x) =>
           '<div class="item">' +
           '<button class="icon" data-act="say" data-id="' + x.id + '" aria-label="Послушать">🔊</button>' +
-          '<div class="pair"><b>' + esc(x.w) + '</b><span>' + esc(x.t) + '</span>' + stars(x.box) +
-          (x.hasAudio ? '<i class="rec" title="Есть своя запись">🎙</i>' : '') + '</div>' +
-          '<button class="icon" data-act="edit" data-id="' + x.id + '" aria-label="Исправить">✏️</button>' +
-          '<button class="icon" data-act="del" data-id="' + x.id + '" aria-label="Удалить">🗑</button>' +
+          '<div class="pair"><b>' + esc(x.w) + '</b><span>' + esc(x.t) + '</span>' + stars(x.box) + '</div>' +
           '</div>'
       )
       .join('');
-  }
-
-  // --- Добавить / исправить слово ---
-  let edit = null; // { id, blob, removeAudio, recorder, chunks }
-  function renderEdit(id) {
-    const x = id ? byId(id) : null;
-    if (id && !x) return go('#list');
-    edit = { id: x ? x.id : null, blob: null, removeAudio: false, recorder: null, hadAudio: !!(x && x.hasAudio) };
-    const letters = (C.extraLetters || '').split('').filter(Boolean);
-    $app.innerHTML =
-      header(x ? 'Исправить слово' : 'Новое слово', true) +
-      '<main class="edit">' +
-      '<label>' + esc(C.wordLabel) + '<input id="f-w" autocomplete="off" autocapitalize="off" spellcheck="false" lang="' + esc(C.lang) + '" value="' + esc(x ? x.w : '') + '"></label>' +
-      (letters.length
-        ? '<div class="letters">' + letters.map((l) => '<button type="button" data-letter="' + l + '">' + l + '</button>').join('') + '</div>'
-        : '') +
-      '<label>Перевод на русский<input id="f-t" autocomplete="off" lang="ru" value="' + esc(x ? x.t : '') + '"></label>' +
-      '<div class="audio-box"><div class="audio-title">Как произносится</div><div id="audio-ctrl"></div></div>' +
-      '<button class="big main" data-act="save">✔ Сохранить</button>' +
-      (x ? '' : '<p class="hint">После сохранения можно сразу вводить следующее слово.</p>') +
-      '</main>';
-    renderAudioCtrl();
-    document.getElementById(x ? 'f-t' : 'f-w').focus();
-  }
-  function renderAudioCtrl() {
-    const el = document.getElementById('audio-ctrl');
-    if (!el || !edit) return;
-    const recording = edit.recorder && edit.recorder.state === 'recording';
-    const hasOwn = !!edit.blob || (edit.hadAudio && !edit.removeAudio);
-    let html = '';
-    if (recording) {
-      html += '<button class="small rec-on" data-act="rec-stop">■ Остановить запись</button>';
-    } else {
-      html += '<button class="small light" data-act="listen">🔊 Послушать</button>';
-      html += '<button class="small light" data-act="rec-start">🎙 ' + (hasOwn ? 'Перезаписать' : 'Записать голос') + '</button>';
-      if (hasOwn) html += '<button class="small light" data-act="rec-del">✖ Убрать запись</button>';
-    }
-    html += '<div class="hint">' +
-      (recording ? 'Говорите слово… потом нажмите «Остановить».'
-        : hasOwn ? 'Слово будет звучать по вашей записи.'
-        : 'Записи нет: слово прочитает голос телефона.') + '</div>';
-    el.innerHTML = html;
-  }
-  async function recStart() {
-    if (!navigator.mediaDevices || !window.MediaRecorder) {
-      toast('Этот телефон не даёт записывать звук в программе.');
-      return;
-    }
-    let stream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch (e) {
-      toast('Нет доступа к микрофону. Разрешите его в настройках.');
-      return;
-    }
-    stopSound();
-    const rec = new MediaRecorder(stream);
-    const chunks = [];
-    rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
-    rec.onstop = () => {
-      stream.getTracks().forEach((t) => t.stop());
-      if (!edit || edit.recorder !== rec) return;
-      if (chunks.length) {
-        edit.blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
-        edit.removeAudio = false;
-        playBlob(edit.blob);
-      }
-      renderAudioCtrl();
-    };
-    edit.recorder = rec;
-    rec.start();
-    renderAudioCtrl();
-  }
-  async function listenEdit() {
-    const w = document.getElementById('f-w').value.trim();
-    if (edit.blob) return playBlob(edit.blob);
-    if (edit.hadAudio && !edit.removeAudio) {
-      const b = await audioGet(edit.id);
-      if (b) return playBlob(b);
-    }
-    if (!w) return toast('Сначала напишите слово.');
-    if (!speakTTS(w)) toast('На телефоне нет такого голоса. Запишите голос сами.');
-  }
-  async function saveEdit() {
-    const w = document.getElementById('f-w').value.trim().replace(/\s+/g, ' ');
-    const t = document.getElementById('f-t').value.trim().replace(/\s+/g, ' ');
-    if (!w || !t) {
-      toast('Заполните оба поля: слово и перевод.');
-      return;
-    }
-    if (edit.recorder && edit.recorder.state === 'recording') {
-      toast('Сначала остановите запись.');
-      return;
-    }
-    const dup = words.find((x) => x.id !== edit.id && x.w.toLowerCase() === w.toLowerCase() && x.t.toLowerCase() === t.toLowerCase());
-    if (dup) {
-      toast('Такое слово уже есть в словаре.');
-      return;
-    }
-    let x = edit.id ? byId(edit.id) : null;
-    if (!x) {
-      x = { id: newId(), w, t, box: 0, right: 0, wrong: 0, hasAudio: false, added: Date.now() };
-      words.push(x);
-    } else {
-      x.w = w;
-      x.t = t;
-    }
-    try {
-      if (edit.blob) {
-        await audioSet(x.id, edit.blob);
-        x.hasAudio = true;
-      } else if (edit.removeAudio) {
-        await audioSet(x.id, null);
-        x.hasAudio = false;
-      }
-    } catch (e) {
-      toast('Запись голоса не сохранилась.');
-    }
-    saveWords();
-    if (edit.id) {
-      toast('Сохранено');
-      history.back();
-    } else {
-      toast('Добавлено: ' + w + ' — ' + t);
-      renderEdit(null);
-    }
-  }
-
-  async function delWord(id) {
-    const x = byId(id);
-    if (!x) return;
-    if (!confirm('Удалить слово «' + x.w + ' — ' + x.t + '»?')) return;
-    words = words.filter((y) => y.id !== id);
-    saveWords();
-    if (x.hasAudio) { try { await audioSet(id, null); } catch (e) { /* не страшно */ } }
-    renderListItems();
-  }
-
-  // --- Копия словаря ---
-  function blobToDataUrl(b) {
-    return new Promise((res) => {
-      const r = new FileReader();
-      r.onload = () => res(r.result);
-      r.readAsDataURL(b);
-    });
-  }
-  async function doExport() {
-    const out = [];
-    for (const x of words) {
-      const y = Object.assign({}, x);
-      if (x.hasAudio) {
-        try {
-          const b = await audioGet(x.id);
-          if (b) y.audio = await blobToDataUrl(b);
-        } catch (e) { /* без записи */ }
-      }
-      out.push(y);
-    }
-    const data = JSON.stringify({ slovar: C.lang, saved: new Date().toISOString(), words: out });
-    const a = document.createElement('a');
-    const d = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
-    a.download = 'slovar-' + C.lang + '-' + d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + '.json';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    toast('Копия сохранена в «Загрузки».');
-  }
-  async function onImportFile(e) {
-    const file = e.target.files && e.target.files[0];
-    e.target.value = '';
-    if (!file) return;
-    let data;
-    try {
-      data = JSON.parse(await file.text());
-    } catch (err) {
-      toast('Это не файл копии словаря.');
-      return;
-    }
-    if (!data || !Array.isArray(data.words)) return toast('Это не файл копии словаря.');
-    if (data.slovar && data.slovar !== C.lang) return toast('Это копия другого словаря.');
-    let added = 0;
-    for (const y of data.words) {
-      if (!y || !y.w || !y.t) continue;
-      if (words.some((x) => x.id === y.id || (x.w.toLowerCase() === String(y.w).toLowerCase() && x.t.toLowerCase() === String(y.t).toLowerCase()))) continue;
-      const x = { id: y.id || newId(), w: String(y.w), t: String(y.t), box: y.box || 0, right: y.right || 0, wrong: y.wrong || 0, hasAudio: false, added: y.added || Date.now() };
-      if (y.audio) {
-        try {
-          const b = await (await fetch(y.audio)).blob();
-          await audioSet(x.id, b);
-          x.hasAudio = true;
-        } catch (err) { /* без записи */ }
-      }
-      words.push(x);
-      added++;
-    }
-    saveWords();
-    toast(added ? 'Добавлено слов из копии: ' + added : 'Все слова из копии уже есть в словаре.');
-    renderListItems();
   }
 
   // --- Проверка ---
@@ -498,7 +266,7 @@
       '<div class="qnum">' + (isRetry ? 'Повторяем ошибку' : 'Слово ' + (quiz.pos + 1) + ' из ' + quiz.first) + '</div>' +
       '<div class="ask">' + (fw ? 'Как это по-русски?' : 'Как это ' + esc(C.askHow) + '?') + '</div>' +
       '<div class="card q">' + esc(q) +
-      (fw ? '<button class="icon say-q" data-act="say" data-id="' + x.id + '" aria-label="Послушать">🔊</button>' : '') +
+      (fw ? '<button class="icon" data-act="say" data-id="' + x.id + '" aria-label="Послушать">🔊</button>' : '') +
       '</div>' +
       (quiz.revealed
         ? '<div class="card a">' + esc(a) +
@@ -560,19 +328,27 @@
       '</main>';
   }
 
-  // ---------- Нажатия ----------
-  $app.addEventListener('click', (e) => {
-    const b = e.target.closest('[data-act]');
-    if (!b) return;
+  function go(hash) {
+    if (location.hash === hash) render();
+    else location.hash = hash;
+  }
+  function render() {
+    stopSound();
+    const h = location.hash.replace(/^#/, '');
+    if (h === 'list') renderList();
+    else if (h === 'quiz') renderQuiz();
+    else renderHome();
+    window.scrollTo(0, 0);
+  }
+
+  function childClick(b) {
     const act = b.dataset.act;
     const id = b.dataset.id;
     switch (act) {
       case 'back': history.length > 1 ? history.back() : go('#'); break;
       case 'home': go('#'); break;
       case 'list': go('#list'); break;
-      case 'add': go('#add'); break;
-      case 'edit': go('#edit/' + id); break;
-      case 'del': delWord(id); break;
+      case 'refresh': toast('Проверяю…'); syncWords(); break;
       case 'say': { const x = byId(id); if (x) speakWord(x); break; }
       case 'quiz': startQuiz(b.dataset.dir); break;
       case 'reveal': {
@@ -583,16 +359,234 @@
         break;
       }
       case 'ans': answer(b.dataset.ok === '1'); break;
-      case 'save': saveEdit(); break;
-      case 'listen': listenEdit(); break;
-      case 'rec-start': recStart(); break;
-      case 'rec-stop': if (edit && edit.recorder) edit.recorder.stop(); break;
-      case 'rec-del': edit.blob = null; edit.removeAudio = true; renderAudioCtrl(); break;
-      case 'export': doExport(); break;
-      case 'import': document.getElementById('import-file').click(); break;
     }
-  });
-  // Кнопки особых букв: вставляют букву в поле слова, не убирая клавиатуру.
+  }
+
+  function startChild() {
+    words = loadWords();
+    window.addEventListener('hashchange', render);
+    $app.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-act]');
+      if (b) childClick(b);
+    });
+    render();
+    syncWords();
+    // Вернулись в приложение — проверить, не добавили ли слов.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') syncWords();
+    });
+    if ('serviceWorker' in navigator && !isLocal) {
+      navigator.serviceWorker.register('../sw.js').catch(() => {});
+    }
+  }
+
+  // =====================================================================
+  //  РЕЖИМ ВЗРОСЛОГО (компьютер): ввод слов и отправка на телефон
+  // =====================================================================
+  const ed = { words: [], editingId: null, filter: '', status: null, sending: false };
+
+  async function api(path, body) {
+    const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' });
+    return r.json();
+  }
+  async function edRefreshStatus() {
+    try {
+      ed.status = (await api('/api/status'))[C.lang];
+    } catch (e) {
+      ed.status = null;
+    }
+    renderEdStatus();
+  }
+  async function edPersist() {
+    try {
+      const r = await api('/api/save', { lang: C.lang, words: ed.words });
+      if (!r.ok) throw new Error(r.msg);
+    } catch (e) {
+      toast('Не сохранилось! Окно программы «Ввод слов» закрыто? ' + (e.message || ''));
+      return false;
+    }
+    await edRefreshStatus();
+    return true;
+  }
+
+  function renderEditor() {
+    const letters = (C.extraLetters || '').split('').filter(Boolean);
+    $app.innerHTML =
+      header(C.title + ' — ввод слов', false) +
+      '<main class="editor">' +
+      '<div class="ed-form">' +
+      '<div class="ed-fields">' +
+      '<label>' + esc(C.wordLabel) + '<input id="f-w" autocomplete="off" spellcheck="false" lang="' + esc(C.lang) + '"></label>' +
+      '<label>Перевод на русский<input id="f-t" autocomplete="off" lang="ru"></label>' +
+      '</div>' +
+      (letters.length
+        ? '<div class="letters">' + letters.map((l) => '<button type="button" data-letter="' + l + '" tabindex="-1">' + l + '</button>').join('') + '</div>'
+        : '') +
+      '<div id="ed-form-btns"></div>' +
+      '<p class="hint">Enter — к переводу, ещё раз Enter — добавить. Каждое слово сразу сохраняется на компьютере.</p>' +
+      '</div>' +
+      '<div id="ed-status"></div>' +
+      '<div class="row-tools">' +
+      '<input id="search" type="search" placeholder="Поиск…">' +
+      '<button class="small light" data-act="ed-child">👀 Как у ребёнка</button>' +
+      '</div>' +
+      '<div class="count" id="ed-count"></div>' +
+      '<div id="list-items"></div>' +
+      voiceStatusHtml() +
+      '</main>';
+    renderEdFormBtns();
+    renderEdStatus();
+    renderEdList();
+    document.getElementById('search').addEventListener('input', (e) => { ed.filter = e.target.value; renderEdList(); });
+    document.getElementById('f-w').focus();
+  }
+  function renderEdFormBtns() {
+    document.getElementById('ed-form-btns').innerHTML = ed.editingId
+      ? '<button class="small main" data-act="ed-save">✔ Сохранить изменение</button><button class="small light" data-act="ed-cancel">Отмена</button>'
+      : '<button class="small main" data-act="ed-save">＋ Добавить слово</button>';
+  }
+  function renderEdStatus() {
+    const el = document.getElementById('ed-status');
+    if (!el) return;
+    const s = ed.status;
+    let html;
+    if (!s) {
+      html = '<div class="ed-st warn">Нет связи с программой «Ввод слов». Запустите её значком на рабочем столе.</div>';
+    } else if (!s.remote) {
+      html = '<div class="ed-st warn">Слова сохраняются на компьютере. GitHub ещё не подключён — на телефон отправить пока нельзя.</div>';
+    } else if (s.dirty) {
+      html = '<div class="ed-st warn"><span>Есть изменения, которые ещё не на телефоне.</span>' +
+        '<button class="small main" data-act="ed-send"' + (ed.sending ? ' disabled' : '') + '>' + (ed.sending ? 'Отправляю…' : '📤 Отправить на телефон') + '</button></div>';
+    } else {
+      html = '<div class="ed-st ok">✓ Все слова отправлены. На телефоне появятся через 1–2 минуты, когда словарик открыт с интернетом.</div>';
+    }
+    el.innerHTML = html;
+  }
+  function renderEdList() {
+    const f = ed.filter.trim().toLowerCase();
+    const items = ed.words.filter((x) => !f || x.w.toLowerCase().includes(f) || x.t.toLowerCase().includes(f)).slice().reverse();
+    document.getElementById('ed-count').textContent = ed.words.length ? 'В словаре ' + wordsCountText(ed.words.length) + ' (новые сверху)' : '';
+    const box = document.getElementById('list-items');
+    if (!items.length) {
+      box.innerHTML = '<p class="hint">' + (ed.words.length ? 'Ничего не найдено.' : 'Слов пока нет. Введите первое слово сверху.') + '</p>';
+      return;
+    }
+    box.innerHTML = items
+      .map(
+        (x) =>
+          '<div class="item' + (x.id === ed.editingId ? ' editing' : '') + '">' +
+          '<button class="icon" data-act="ed-say" data-id="' + x.id + '" title="Послушать">🔊</button>' +
+          '<div class="pair"><b>' + esc(x.w) + '</b><span>' + esc(x.t) + '</span></div>' +
+          '<button class="icon" data-act="ed-edit" data-id="' + x.id + '" title="Исправить">✏️</button>' +
+          '<button class="icon" data-act="ed-del" data-id="' + x.id + '" title="Удалить">🗑</button>' +
+          '</div>'
+      )
+      .join('');
+  }
+  function edClearForm() {
+    ed.editingId = null;
+    document.getElementById('f-w').value = '';
+    document.getElementById('f-t').value = '';
+    renderEdFormBtns();
+    renderEdList();
+    document.getElementById('f-w').focus();
+  }
+  async function edSave() {
+    const w = document.getElementById('f-w').value.trim().replace(/\s+/g, ' ');
+    const t = document.getElementById('f-t').value.trim().replace(/\s+/g, ' ');
+    if (!w || !t) {
+      toast('Заполните оба поля: слово и перевод.');
+      document.getElementById(w ? 'f-t' : 'f-w').focus();
+      return;
+    }
+    const dup = ed.words.find((x) => x.id !== ed.editingId && x.w.toLowerCase() === w.toLowerCase() && x.t.toLowerCase() === t.toLowerCase());
+    if (dup) {
+      toast('Такое слово уже есть.');
+      return;
+    }
+    const before = JSON.stringify(ed.words);
+    if (ed.editingId) {
+      const x = ed.words.find((y) => y.id === ed.editingId);
+      if (x) { x.w = w; x.t = t; }
+    } else {
+      ed.words.push({ id: newId(), w, t });
+    }
+    if (await edPersist()) {
+      toast(ed.editingId ? 'Исправлено' : 'Добавлено: ' + w + ' — ' + t);
+      edClearForm();
+    } else {
+      ed.words = JSON.parse(before);
+    }
+  }
+  async function edDelete(id) {
+    const x = ed.words.find((y) => y.id === id);
+    if (!x || !confirm('Удалить слово «' + x.w + ' — ' + x.t + '»?')) return;
+    const before = ed.words;
+    ed.words = ed.words.filter((y) => y.id !== id);
+    if (await edPersist()) {
+      if (ed.editingId === id) edClearForm();
+      else renderEdList();
+    } else {
+      ed.words = before;
+    }
+  }
+  function edEdit(id) {
+    const x = ed.words.find((y) => y.id === id);
+    if (!x) return;
+    ed.editingId = id;
+    document.getElementById('f-w').value = x.w;
+    document.getElementById('f-t').value = x.t;
+    renderEdFormBtns();
+    renderEdList();
+    window.scrollTo(0, 0);
+    document.getElementById('f-w').focus();
+  }
+  async function edSend() {
+    ed.sending = true;
+    renderEdStatus();
+    let r;
+    try {
+      r = await api('/api/send', { lang: C.lang });
+    } catch (e) {
+      r = { ok: false, msg: 'нет связи с программой «Ввод слов»' };
+    }
+    ed.sending = false;
+    if (r.ok) toast('Отправлено на телефон ✓');
+    else alert('Не получилось отправить:\n\n' + (r.msg || ''));
+    edRefreshStatus();
+  }
+
+  async function startEditor() {
+    document.body.classList.add('is-editor');
+    $app.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-act]');
+      if (!b) return;
+      const id = b.dataset.id;
+      switch (b.dataset.act) {
+        case 'ed-save': edSave(); break;
+        case 'ed-cancel': edClearForm(); break;
+        case 'ed-edit': edEdit(id); break;
+        case 'ed-del': edDelete(id); break;
+        case 'ed-say': { const x = ed.words.find((y) => y.id === id); if (x) speakWord(x); break; }
+        case 'ed-send': edSend(); break;
+        case 'ed-child': window.open('./?view=child', 'child-' + C.lang, 'width=420,height=840'); break;
+      }
+    });
+    $app.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.target.id === 'f-w') { e.preventDefault(); document.getElementById('f-t').focus(); }
+      else if (e.key === 'Enter' && e.target.id === 'f-t') { e.preventDefault(); edSave(); }
+      else if (e.key === 'Escape' && ed.editingId) edClearForm();
+    });
+    try {
+      ed.words = (await fetchServerWords()).map((y) => ({ id: y.id, w: y.w, t: y.t, ...(y.audio ? { audio: y.audio } : {}) }));
+    } catch (e) {
+      ed.words = [];
+    }
+    renderEditor();
+    edRefreshStatus();
+  }
+
+  // Кнопки особых букв: вставляют букву в поле слова, не уводя курсор.
   $app.addEventListener('pointerdown', (e) => {
     if (e.target.closest('[data-letter]')) e.preventDefault();
   });
@@ -606,30 +600,7 @@
     inp.focus();
     inp.setSelectionRange(s + 1, s + 1);
   });
-  $app.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' || !e.target.matches('.edit input')) return;
-    e.preventDefault();
-    if (e.target.id === 'f-w') document.getElementById('f-t').focus();
-    else saveEdit();
-  });
 
-  // ---------- Переходы между экранами ----------
-  function render() {
-    stopSound();
-    if (edit && edit.recorder && edit.recorder.state === 'recording') edit.recorder.stop();
-    edit = null;
-    const h = location.hash.replace(/^#/, '');
-    if (h === 'list') renderList();
-    else if (h === 'add') renderEdit(null);
-    else if (h.startsWith('edit/')) renderEdit(h.slice(5));
-    else if (h === 'quiz') renderQuiz();
-    else renderHome();
-    window.scrollTo(0, 0);
-  }
-  window.addEventListener('hashchange', render);
-  render();
-
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    navigator.serviceWorker.register('../sw.js').catch(() => {});
-  }
+  if (EDITOR) startEditor();
+  else startChild();
 })();
