@@ -23,6 +23,28 @@
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
+  // Поиск: без разницы большие/маленькие, е/ё, и казахские буквы ищутся обычными (а → ә, к → қ…).
+  const FOLD = { 'ё': 'е', 'ә': 'а', 'і': 'и', 'ң': 'н', 'ғ': 'г', 'ү': 'у', 'ұ': 'у', 'қ': 'к', 'ө': 'о', 'һ': 'х' };
+  function fold(s) {
+    return String(s || '').toLowerCase().replace(/[ёәіңғүұқөһ]/g, (c) => FOLD[c]).replace(/\s+/g, ' ').trim();
+  }
+  function matches(x, q) {
+    return !q || fold(x.w).includes(q) || fold(x.t).includes(q);
+  }
+  function searchBoxHtml(value) {
+    return '<div class="search-box"><span class="search-ico">🔍</span>' +
+      '<input id="search" type="text" inputmode="search" enterkeyhint="search" autocomplete="off" spellcheck="false" placeholder="Найти слово…" value="' + esc(value) + '">' +
+      '<button type="button" class="search-clear" id="search-clear" aria-label="Очистить"' + (value ? '' : ' hidden') + '>✕</button></div>';
+  }
+  function bindSearch(onChange) {
+    const inp = document.getElementById('search');
+    const clr = document.getElementById('search-clear');
+    if (!inp) return;
+    inp.addEventListener('input', () => { clr.hidden = !inp.value; onChange(inp.value); });
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); });
+    clr.addEventListener('click', () => { inp.value = ''; clr.hidden = true; onChange(''); inp.focus(); });
+  }
+
   let toastTimer = null;
   function toast(msg) {
     let el = document.getElementById('toast');
@@ -278,21 +300,26 @@
       '<div class="tabs">' +
       TABS.map(([k, name]) => '<button data-act="tab" data-tab="' + k + '" class="' + (k === listTab ? 'on' : '') + '">' + name + ' <i>' + tabWords(k).length + '</i></button>').join('') +
       '</div>' +
-      (listTab === 'all' && words.length > 8 ? '<div class="row-tools"><input id="search" type="search" placeholder="Поиск…" value="' + esc(listFilter) + '"></div>' : '') +
+      (words.length ? searchBoxHtml(listFilter) : '') +
       '<div id="list-items"></div>' +
       '</main>';
     renderListItems();
-    const s = document.getElementById('search');
-    if (s) s.addEventListener('input', () => { listFilter = s.value; renderListItems(); });
+    bindSearch((v) => { listFilter = v; renderListItems(); });
   }
   function renderListItems() {
     const box = document.getElementById('list-items');
     if (!box) return;
-    const f = listTab === 'all' ? listFilter.trim().toLowerCase() : '';
-    const items = tabWords(listTab)
-      .filter((x) => !f || x.w.toLowerCase().includes(f) || x.t.toLowerCase().includes(f))
-      .slice()
-      .reverse(); // новые сверху
+    const q = fold(listFilter);
+    document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', !q && b.dataset.tab === listTab));
+    if (q) {
+      // Ищем по всему словарю, какая бы вкладка ни была открыта.
+      const found = words.filter((x) => matches(x, q)).slice().reverse();
+      box.innerHTML = found.length
+        ? '<p class="found">Найдено: ' + found.length + '</p>' + found.map(itemHtml).join('')
+        : '<p class="hint">Такого слова нет.</p>';
+      return;
+    }
+    const items = tabWords(listTab).slice().reverse(); // новые сверху
     if (!items.length) {
       const empty = { new: 'Новых слов нет.', learned: 'Пока нет выученных слов. Слово выучено, если угадал его 3 раза подряд.', hard: 'Трудных слов нет. Молодец! 👍', all: words.length ? 'Ничего не найдено.' : 'Пока нет ни одного слова.' };
       box.innerHTML = '<p class="hint">' + empty[listTab] + '</p>';
@@ -593,7 +620,7 @@
       case 'home': go('#'); break;
       case 'list': go('#list'); break;
       case 'stats': go('#stats'); break;
-      case 'tab': listTab = b.dataset.tab; renderList(); break;
+      case 'tab': listTab = b.dataset.tab; listFilter = ''; renderList(); break;
       case 'dir': stats.dir = b.dataset.dir; saveState(); renderHome(); break;
       case 'mode': stats.mode = b.dataset.mode; saveState(); renderHome(); break;
       case 'pick': pickAnswer(id); break;
@@ -684,7 +711,7 @@
       '</div>' +
       '<div id="ed-status"></div>' +
       '<div class="row-tools">' +
-      '<input id="search" type="search" placeholder="Поиск…">' +
+      searchBoxHtml(ed.filter) +
       '<button class="small light" data-act="ed-child">👀 Как у ребёнка</button>' +
       '</div>' +
       '<div class="count" id="ed-count"></div>' +
@@ -693,7 +720,7 @@
     renderEdFormBtns();
     renderEdStatus();
     renderEdList();
-    document.getElementById('search').addEventListener('input', (e) => { ed.filter = e.target.value; renderEdList(); });
+    bindSearch((v) => { ed.filter = v; renderEdList(); });
     document.getElementById('f-w').focus();
   }
   function renderEdFormBtns() {
@@ -726,12 +753,12 @@
     return d + '.' + m;
   }
   function renderEdList() {
-    const f = ed.filter.trim().toLowerCase();
-    const items = ed.words.filter((x) => !f || x.w.toLowerCase().includes(f) || x.t.toLowerCase().includes(f)).slice().reverse();
-    document.getElementById('ed-count').textContent = ed.words.length ? 'В словаре ' + wordsCountText(ed.words.length) + ' (новые сверху)' : '';
+    const f = fold(ed.filter);
+    const items = ed.words.filter((x) => matches(x, f)).slice().reverse();
+    document.getElementById('ed-count').textContent = !ed.words.length ? '' : f ? 'Найдено: ' + items.length + ' из ' + ed.words.length : 'В словаре ' + wordsCountText(ed.words.length) + ' (новые сверху)';
     const box = document.getElementById('list-items');
     if (!items.length) {
-      box.innerHTML = '<p class="hint">' + (ed.words.length ? 'Ничего не найдено.' : 'Слов пока нет. Введите первое слово сверху.') + '</p>';
+      box.innerHTML = '<p class="hint">' + (ed.words.length ? 'Такого слова нет.' : 'Слов пока нет. Введите первое слово сверху.') + '</p>';
       return;
     }
     box.innerHTML = items

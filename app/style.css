@@ -213,3 +213,12 @@ body.is-editor main { max-width: 760px; }
   opacity: 0; pointer-events: none; transition: all .25s; z-index: 20;
 }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* Поиск */
+.search-box { position: relative; flex: 1; min-width: 0; margin-bottom: 10px; }
+.row-tools .search-box { margin-bottom: 0; }
+.search-box .search-ico { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); font-size: 18px; pointer-events: none; opacity: .7; }
+.search-box input { display: block; width: 100%; margin: 0; font-size: 18px; padding: 11px 44px 11px 42px; border-radius: 12px; border: 2px solid #cfd5de; background: #fff; }
+.search-box .search-clear { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 34px; height: 34px; border-radius: 50%; background: #eef0f4; color: #667085; font-size: 16px; padding: 0; }
+.search-box .search-clear[hidden] { display: none; }
+.found { color: #667085; font-size: 14px; margin: 0 0 6px; }
