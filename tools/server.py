@@ -1,6 +1,8 @@
 # «Ввод слов»: маленький сервер на этом компьютере.
 # Показывает словарик в браузере (http://localhost:8770/), сохраняет слова
 # в kz/words.json и en/words.json, а по кнопке «Отправить на телефон» — на GitHub.
+import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -8,7 +10,7 @@ import sys
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PORT = 8770
+PORT = int(os.environ.get("SLOVAR_PORT", "8770"))  # другой порт — только для проверок
 FOLDER = {"kk": "kz", "en": "en"}
 NAME = {"kk": "каз", "en": "англ"}
 ALLOWED_ORIGINS = {f"http://localhost:{PORT}", f"http://127.0.0.1:{PORT}"}
@@ -46,7 +48,7 @@ def status():
         unpushed = int(out) if code == 0 and out.isdigit() else 1  # ещё ни разу не отправляли
     res = {}
     for lang in FOLDER:
-        code, out = git("status", "--porcelain", "--", rel(lang))
+        code, out = git("status", "--porcelain", "--", rel(lang), f"{FOLDER[lang]}/audio")
         res[lang] = {"remote": remote, "dirty": bool(out.strip()) or unpushed > 0}
     return res
 
@@ -63,6 +65,8 @@ def clean_words(raw):
             continue
         seen.add(wid)
         item = {"id": wid, "w": w, "t": t}
+        if x.get("added"):
+            item["added"] = str(x["added"])[:10]
         if x.get("audio"):
             item["audio"] = str(x["audio"])[:200]
         out.append(item)
@@ -80,14 +84,67 @@ def write_words(lang, words):
     os.replace(tmp, path)
 
 
+# Озвучка: два голоса по очереди (какой голос у слова — зависит от его номера-id).
+VOICES = {
+    "kk": ["kk-KZ-AigulNeural", "kk-KZ-DauletNeural"],
+    "en": ["en-US-JennyNeural", "en-US-GuyNeural"],
+}
+
+
+def voice_for(lang, wid):
+    return VOICES[lang][int(hashlib.sha1(wid.encode("utf-8")).hexdigest(), 16) % 2]
+
+
+def make_audio(lang, words):
+    """Озвучивает слова, у которых ещё нет звука; лишние звуки удаляет."""
+    import edge_tts
+
+    folder = os.path.join(ROOT, FOLDER[lang], "audio")
+    os.makedirs(folder, exist_ok=True)
+    jobs = []
+    for x in words:
+        v = voice_for(lang, x["id"])
+        h = hashlib.sha1((v + "|" + x["w"]).encode("utf-8")).hexdigest()[:8]
+        name = f"{x['id']}-{h}.mp3"
+        x["audio"] = "audio/" + name
+        path = os.path.join(folder, name)
+        if not os.path.exists(path):
+            jobs.append((x["w"], v, path))
+
+    async def one(sem, text, v, path):
+        async with sem:
+            await edge_tts.Communicate(text, v, rate="-10%").save(path + ".part")
+            os.replace(path + ".part", path)
+
+    async def run():
+        sem = asyncio.Semaphore(4)
+        await asyncio.gather(*(one(sem, *j) for j in jobs))
+
+    if jobs:
+        asyncio.run(run())
+    keep = {x["audio"].split("/")[-1] for x in words}
+    for f in os.listdir(folder):
+        if f not in keep:
+            os.remove(os.path.join(folder, f))
+    return len(jobs)
+
+
 def send(lang):
     if not os.path.exists(words_path(lang)):
         return False, "Слов ещё нет."
-    git("add", "--", rel(lang))
-    code, _ = git("diff", "--cached", "--quiet", "--", rel(lang))
+    with open(words_path(lang), encoding="utf-8") as f:
+        words = clean_words(json.load(f).get("words"))
+    try:
+        make_audio(lang, words)
+    except Exception as e:
+        return False, "Не получилось озвучить слова (нет интернета?): " + str(e)
+    write_words(lang, words)
+    audio_rel = f"{FOLDER[lang]}/audio"
+    git("add", "-A", "--", rel(lang), audio_rel)
+    code, _ = git("diff", "--cached", "--quiet", "--", rel(lang), audio_rel)
     if code != 0:
-        n = len(json.load(open(words_path(lang), encoding="utf-8"))["words"])
-        code, out = git("commit", "-m", f"Слова ({NAME[lang]}): {n}", "--", rel(lang))
+        n = len(words)
+        code, out = git("commit", "-m", f"Слова ({NAME[lang]}): {n}", "--", rel(lang), audio_rel)
         if code != 0:
             return False, out
     if not has_remote():

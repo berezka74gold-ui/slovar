@@ -1,6 +1,8 @@
 // Чтобы словарик открывался без интернета: файлы программы хранятся в телефоне
 // и тихо обновляются, когда интернет есть.
-const CACHE = 'slovarik-v2';
+const CACHE = 'slovarik-v3';
+const PRAISE = [];
+for (const d of ['kz', 'en']) for (const l of ['great', 'good', 'ok', 'try']) for (const i of [0, 1]) PRAISE.push('./' + d + '/praise/' + l + '_' + i + '.mp3');
 const FILES = [
   './',
   './index.html',
@@ -19,13 +21,14 @@ const FILES = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.concat(PRAISE))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      // звуки слов (slovarik-audio-…) не трогаем — их ведёт сам словарик
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && !k.startsWith('slovarik-audio')).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });

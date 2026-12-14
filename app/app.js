@@ -2,16 +2,20 @@
 // Настройки словаря задаются в window.SLOVAR в index.html папки kz/ или en/.
 //
 // Два режима:
-//  - на телефоне (и по ссылке ?view=child) — режим ребёнка: проверка и просмотр слов;
+//  - на телефоне (и по ссылке ?view=child) — режим ребёнка: тесты, успехи, список слов;
 //    слова сами берутся из words.json на GitHub, успехи хранятся в телефоне;
 //  - на компьютере (localhost, через «Ввод слов») — режим взрослого: ввод слов
-//    и кнопка «Отправить на телефон».
+//    и кнопка «Отправить на телефон» (там же слова озвучиваются).
 (function () {
   'use strict';
 
   const C = window.SLOVAR;
   const $app = document.getElementById('app');
   const QUIZ_SIZE = 10;
+  const NEW_DAYS = 7;      // «новые слова» — добавленные за последнюю неделю
+  const NEW_FALLBACK = 10; // если за неделю ничего — последние 10
+  const LEARNED_BOX = 3;   // угадал 3 раза подряд — выучено
+  const AUDIO_CACHE = 'slovarik-audio';
   const isLocal = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
   const EDITOR = isLocal && new URLSearchParams(location.search).get('view') !== 'child';
 
@@ -36,14 +40,28 @@
     const b = Math.max(0, Math.min(5, box || 0));
     return '<span class="stars" title="Насколько выучено">' + '★'.repeat(b) + '<span class="dim">' + '★'.repeat(5 - b) + '</span></span>';
   }
-  function wordsCountText(n) {
+  function plural(n, one, few, many) {
     const m10 = n % 10, m100 = n % 100;
-    if (m10 === 1 && m100 !== 11) return n + ' слово';
-    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return n + ' слова';
-    return n + ' слов';
+    if (m10 === 1 && m100 !== 11) return n + ' ' + one;
+    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return n + ' ' + few;
+    return n + ' ' + many;
   }
+  const wordsCountText = (n) => plural(n, 'слово', 'слова', 'слов');
   function newId() {
     return Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+  function dayStr(d) {
+    const p = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  }
+  function today() {
+    return dayStr(new Date());
+  }
+  function daysAgo(s) {
+    if (!s) return Infinity;
+    const [y, m, d] = s.split('-').map(Number);
+    const t = new Date();
+    return Math.round((new Date(t.getFullYear(), t.getMonth(), t.getDate()) - new Date(y, m - 1, d)) / 86400000);
   }
   function header(title, back) {
     return (
@@ -78,11 +96,7 @@
   }
   if (hasTTS) {
     pickVoice();
-    speechSynthesis.onvoiceschanged = () => {
-      pickVoice();
-      const el = document.getElementById('voice-status');
-      if (el) el.outerHTML = voiceStatusHtml();
-    };
+    speechSynthesis.onvoiceschanged = pickVoice;
   }
 
   let currentAudio = null;
@@ -92,6 +106,13 @@
       currentAudio = null;
     }
     if (hasTTS) speechSynthesis.cancel();
+  }
+  function playUrl(url) {
+    stopSound();
+    const a = new Audio(url);
+    currentAudio = a;
+    // AbortError — звук просто прервали следующим нажатием, это не ошибка.
+    return a.play().then(() => true, (e) => !!e && e.name === 'AbortError');
   }
   function speakTTS(text) {
     if (!hasTTS || !text) return false;
@@ -105,58 +126,48 @@
     speechSynthesis.speak(u);
     return true;
   }
-  // Если у слова есть звуковой файл — играем его, иначе голос телефона.
+  // У слова есть звук (Айгуль/Даулет) — играем его, иначе голос телефона.
   async function speakWord(wd) {
-    if (wd.audio) {
-      stopSound();
-      const a = new Audio(wd.audio);
-      currentAudio = a;
-      try {
-        await a.play();
-        return true;
-      } catch (e) { /* пробуем голос телефона */ }
-    }
+    if (wd.audio && (await playUrl(wd.audio))) return true;
     if (speakTTS(wd.w)) return true;
-    toast('На этом устройстве нет голоса (' + C.langName + ').');
+    toast(wd.audio ? 'Звук не загрузился. Нужен интернет один раз.' : 'Слово ещё не озвучено.');
     return false;
-  }
-  function voiceStatusHtml() {
-    let txt;
-    let cls = 'ok';
-    if (!hasTTS) {
-      txt = 'Этот браузер не умеет говорить.';
-      cls = 'warn';
-    } else if (voice) {
-      txt = '🔊 Голос: ' + C.langName + ' есть';
-    } else if (!voicesLoaded) {
-      txt = '🔊 Проверяю голос…';
-      cls = 'muted';
-    } else {
-      txt = '⚠ На этом устройстве нет голоса (' + C.langName + ').';
-      cls = 'warn';
-    }
-    return '<div id="voice-status" class="voice ' + cls + '">' + txt + '</div>';
   }
 
   // =====================================================================
   //  РЕЖИМ РЕБЁНКА
   // =====================================================================
   let words = [];
+  let stats = {};
 
-  function loadWords() {
+  function loadState() {
+    let d = {};
     try {
-      const d = JSON.parse(localStorage.getItem(C.storeKey) || '{}');
-      return Array.isArray(d.words) ? d.words : [];
-    } catch (e) {
-      return [];
-    }
+      d = JSON.parse(localStorage.getItem(C.storeKey) || '{}') || {};
+    } catch (e) { /* пусто */ }
+    words = Array.isArray(d.words) ? d.words : [];
+    stats = Object.assign({ dir: 'ru', tests: 0, best: 0, perfect: 0, right: 0, wrong: 0, streak: 0, lastDay: '' }, d.stats || {});
   }
-  function saveWords() {
-    localStorage.setItem(C.storeKey, JSON.stringify({ words }));
+  function saveState() {
+    localStorage.setItem(C.storeKey, JSON.stringify({ words, stats }));
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   }
   function byId(id) {
     return words.find((x) => x.id === id);
+  }
+  const isLearned = (x) => (x.box || 0) >= LEARNED_BOX;
+  const isHard = (x) => (x.wrong || 0) > 0 && !isLearned(x);
+  const neverAsked = (x) => !(x.right || x.wrong);
+  // Новые слова: за неделю, а если за неделю ничего — последние 10.
+  function newWords() {
+    const week = words.filter((x) => daysAgo(x.added) <= NEW_DAYS);
+    if (week.length) return { list: week, label: 'за неделю: ' + wordsCountText(week.length) };
+    const last = words.slice(-NEW_FALLBACK);
+    return { list: last, label: 'последние ' + wordsCountText(last.length) };
+  }
+  function streakNow() {
+    const a = daysAgo(stats.lastDay);
+    return a <= 1 ? stats.streak || 0 : 0;
   }
 
   // Берём свежий список слов с GitHub; звёздочки (успехи) остаются из телефона.
@@ -171,39 +182,95 @@
     words.forEach((x) => (old[x.id] = x));
     const next = server.map((y) => {
       const o = old[y.id] || {};
-      return { id: y.id, w: y.w, t: y.t, audio: y.audio || '', box: o.box || 0, right: o.right || 0, wrong: o.wrong || 0, last: o.last || 0 };
+      return {
+        id: y.id, w: y.w, t: y.t, audio: y.audio || '', added: y.added || '',
+        box: o.box || 0, right: o.right || 0, wrong: o.wrong || 0, last: o.last || 0,
+      };
     });
+    cacheAudio(next);
     if (JSON.stringify(next) === JSON.stringify(words)) return;
+    const hadWords = words.length > 0;
     const added = next.filter((x) => !old[x.id]).length;
     words = next;
-    saveWords();
-    if (added && old && Object.keys(old).length) toast('Новых слов: ' + added);
+    saveState();
+    if (added && hadWords) toast('Новых слов: ' + added + ' 🎉');
     const h = location.hash.replace(/^#/, '');
-    if (h === '' || h === 'list') render();
+    if (h === '' || h === 'list' || h === 'stats') render();
+  }
+  // Заранее скачиваем звуки слов в телефон — чтобы говорили и без интернета.
+  async function cacheAudio(list) {
+    if (!('caches' in window)) return;
+    try {
+      const c = await caches.open(AUDIO_CACHE + '-' + C.lang);
+      const want = new Set(list.filter((x) => x.audio).map((x) => new URL(x.audio, location.href).href));
+      for (const req of await c.keys()) if (!want.has(req.url)) await c.delete(req);
+      for (const url of want) if (!(await c.match(url))) await c.add(url).catch(() => {});
+    } catch (e) { /* не страшно */ }
   }
 
   function renderHome() {
     const n = words.length;
-    $app.innerHTML =
-      header(C.title, false) +
-      '<main class="home">' +
-      '<div class="count">' + (n ? 'В словаре ' + wordsCountText(n) : 'Словарь пока пустой') + '</div>' +
-      (n
-        ? '<button class="big main" data-act="quiz" data-dir="ru">▶ Проверка<small>русское → ' + esc(C.langNameShort) + '</small></button>' +
-          '<button class="big second" data-act="quiz" data-dir="fw">▶ Проверка<small>' + esc(C.langNameShort) + ' → русское</small></button>' +
-          '<button class="big light" data-act="list">📖 Все слова</button>'
-        : '<p class="hint">Слова появятся, когда взрослый добавит их на компьютере. Нужен интернет.</p>' +
-          '<button class="big light" data-act="refresh">🔄 Проверить новые слова</button>') +
-      voiceStatusHtml() +
-      '</main>';
+    const dirRu = stats.dir !== 'fw';
+    let body;
+    if (!n) {
+      body =
+        '<div class="count">Словарь пока пустой</div>' +
+        '<p class="hint">Слова появятся, когда взрослый добавит их на компьютере. Нужен интернет.</p>' +
+        '<button class="big light" data-act="refresh">🔄 Проверить новые слова</button>';
+    } else {
+      const nw = newWords();
+      const fresh = nw.list.filter(neverAsked).length;
+      const hard = words.filter(isHard).length;
+      const learned = words.filter(isLearned).length;
+      const streak = streakNow();
+      body =
+        '<div class="dir-switch">' +
+        '<button data-act="dir" data-dir="ru" class="' + (dirRu ? 'on' : '') + '">русское → ' + esc(C.langNameShort) + '</button>' +
+        '<button data-act="dir" data-dir="fw" class="' + (dirRu ? '' : 'on') + '">' + esc(C.langNameShort) + ' → русское</button>' +
+        '</div>' +
+        '<button class="big main" data-act="quiz" data-set="new">🆕 Новые слова<small>' + esc(nw.label) + '</small>' +
+        (fresh ? '<span class="badge">Новые! ' + fresh + '</span>' : '') + '</button>' +
+        '<button class="big second" data-act="quiz" data-set="all">📚 Все слова<small>' + Math.min(QUIZ_SIZE, n) + ' из ' + wordsCountText(n) + '</small></button>' +
+        (hard ? '<button class="big hard" data-act="quiz" data-set="hard">🔥 Трудные слова<small>' + wordsCountText(hard) + '</small></button>' : '') +
+        '<div class="progress-box">' +
+        '<div class="pb-title">Выучено ' + learned + ' из ' + wordsCountText(n) + '</div>' +
+        '<div class="progress"><div style="width:' + Math.round((learned / n) * 100) + '%"></div></div>' +
+        (streak ? '<div class="streak">🔥 Занимаешься ' + plural(streak, 'день', 'дня', 'дней') + ' подряд!</div>' : '') +
+        '</div>' +
+        '<div class="two">' +
+        '<button class="big light" data-act="list">📖 Слова</button>' +
+        '<button class="big light" data-act="stats">🏆 Успехи</button>' +
+        '</div>';
+      if (hasTTS && voicesLoaded && !voice && words.some((x) => !x.audio)) {
+        body += '<div class="voice warn">Часть слов ещё не озвучена: их озвучит компьютер при отправке.</div>';
+      }
+    }
+    $app.innerHTML = header(C.title, false) + '<main class="home">' + body + '</main>';
   }
 
+  // --- Список слов ---
+  let listTab = 'new';
   let listFilter = '';
+  const TABS = [
+    ['new', 'Новые'],
+    ['all', 'Все'],
+    ['learned', 'Выученные'],
+    ['hard', 'Трудные'],
+  ];
+  function tabWords(tab) {
+    if (tab === 'new') return newWords().list;
+    if (tab === 'learned') return words.filter(isLearned);
+    if (tab === 'hard') return words.filter(isHard);
+    return words;
+  }
   function renderList() {
     $app.innerHTML =
-      header('Все слова', true) +
+      header('Слова', true) +
       '<main class="list">' +
-      (words.length > 8 ? '<div class="row-tools"><input id="search" type="search" placeholder="Поиск…" value="' + esc(listFilter) + '"></div>' : '') +
+      '<div class="tabs">' +
+      TABS.map(([k, name]) => '<button data-act="tab" data-tab="' + k + '" class="' + (k === listTab ? 'on' : '') + '">' + name + ' <i>' + tabWords(k).length + '</i></button>').join('') +
+      '</div>' +
+      (listTab === 'all' && words.length > 8 ? '<div class="row-tools"><input id="search" type="search" placeholder="Поиск…" value="' + esc(listFilter) + '"></div>' : '') +
       '<div id="list-items"></div>' +
       '</main>';
     renderListItems();
@@ -213,40 +280,73 @@
   function renderListItems() {
     const box = document.getElementById('list-items');
     if (!box) return;
-    const f = listFilter.trim().toLowerCase();
-    const items = words.filter((x) => !f || x.w.toLowerCase().includes(f) || x.t.toLowerCase().includes(f));
+    const f = listTab === 'all' ? listFilter.trim().toLowerCase() : '';
+    const items = tabWords(listTab)
+      .filter((x) => !f || x.w.toLowerCase().includes(f) || x.t.toLowerCase().includes(f))
+      .slice()
+      .reverse(); // новые сверху
     if (!items.length) {
-      box.innerHTML = '<p class="hint">' + (words.length ? 'Ничего не найдено.' : 'Пока нет ни одного слова.') + '</p>';
+      const empty = { new: 'Новых слов нет.', learned: 'Пока нет выученных слов. Слово выучено, если угадал его 3 раза подряд.', hard: 'Трудных слов нет. Молодец! 👍', all: words.length ? 'Ничего не найдено.' : 'Пока нет ни одного слова.' };
+      box.innerHTML = '<p class="hint">' + empty[listTab] + '</p>';
       return;
     }
-    box.innerHTML = items
-      .map(
-        (x) =>
-          '<div class="item">' +
-          '<button class="icon" data-act="say" data-id="' + x.id + '" aria-label="Послушать">🔊</button>' +
-          '<div class="pair"><b>' + esc(x.w) + '</b><span>' + esc(x.t) + '</span>' + stars(x.box) + '</div>' +
-          '</div>'
-      )
-      .join('');
+    box.innerHTML = items.map(itemHtml).join('');
+  }
+  function itemHtml(x) {
+    return (
+      '<div class="item">' +
+      '<button class="icon" data-act="say" data-id="' + x.id + '" aria-label="Послушать">🔊</button>' +
+      '<div class="pair"><b>' + esc(x.w) + '</b><span>' + esc(x.t) + '</span>' + stars(x.box) + '</div>' +
+      '</div>'
+    );
   }
 
-  // --- Проверка ---
+  // --- Успехи ---
+  function renderStats() {
+    const n = words.length;
+    const learned = words.filter(isLearned).length;
+    const hard = words.filter(isHard);
+    const total = (stats.right || 0) + (stats.wrong || 0);
+    const cell = (big, small) => '<div class="st"><b>' + big + '</b><span>' + small + '</span></div>';
+    $app.innerHTML =
+      header('Мои успехи', true) +
+      '<main class="stats">' +
+      '<div class="st-grid">' +
+      cell(learned + ' / ' + n, 'слов выучено') +
+      cell(stats.tests || 0, 'тестов пройдено') +
+      cell(stats.perfect || 0, 'тестов без ошибок') +
+      cell((stats.best ? Math.round(stats.best * 100) : 0) + '%', 'лучший результат') +
+      cell(streakNow(), 'дней подряд 🔥') +
+      cell(total ? Math.round(((stats.right || 0) / total) * 100) + '%' : '—', 'правильных ответов') +
+      '</div>' +
+      '<h2>Трудные слова</h2>' +
+      (hard.length ? hard.map(itemHtml).join('') : '<p class="hint">Трудных слов нет. Молодец! 👍</p>') +
+      '</main>';
+  }
+
+  // --- Тест ---
   let quiz = null;
-  function startQuiz(dir) {
-    if (!words.length) return go('#');
-    const n = Math.min(QUIZ_SIZE, words.length);
-    const pool = words.slice();
+  function poolFor(set) {
+    if (set === 'new') return newWords().list;
+    if (set === 'hard') return words.filter(isHard);
+    return words;
+  }
+  function startQuiz(set) {
+    const source = poolFor(set);
+    if (!source.length) return go('#');
+    const n = Math.min(QUIZ_SIZE, source.length);
+    const pool = source.slice();
     const chosen = [];
     while (chosen.length < n) {
-      // Плохо выученные слова выпадают чаще.
-      const weights = pool.map((x) => Math.pow(6 - Math.min(5, x.box || 0), 2));
+      // Плохо выученные и ещё не встречавшиеся слова выпадают чаще.
+      const weights = pool.map((x) => Math.pow(6 - Math.min(5, x.box || 0), 2) * (neverAsked(x) ? 2 : 1));
       let r = Math.random() * weights.reduce((a, b) => a + b, 0);
       let i = 0;
       while (i < pool.length - 1 && r >= weights[i]) { r -= weights[i]; i++; }
       chosen.push(pool[i].id);
       pool.splice(i, 1);
     }
-    quiz = { dir, queue: chosen, pos: 0, first: n, right: 0, wrongIds: [], retried: {}, revealed: false };
+    quiz = { set, dir: stats.dir === 'fw' ? 'fw' : 'ru', queue: chosen, pos: 0, first: n, right: 0, wrongIds: [], retried: {}, revealed: false, done: false };
     go('#quiz');
   }
   function renderQuiz() {
@@ -260,10 +360,11 @@
     const a = fw ? x.t : x.w;
     const done = Math.min(quiz.pos, quiz.first);
     $app.innerHTML =
-      header('Проверка', true) +
+      header('Тест', true) +
       '<main class="quiz">' +
       '<div class="progress"><div style="width:' + Math.round((done / quiz.first) * 100) + '%"></div></div>' +
-      '<div class="qnum">' + (isRetry ? 'Повторяем ошибку' : 'Слово ' + (quiz.pos + 1) + ' из ' + quiz.first) + '</div>' +
+      '<div class="qnum">' + (isRetry ? 'Повторяем ошибку' : 'Слово ' + (quiz.pos + 1) + ' из ' + quiz.first) +
+      ' · ✓ ' + quiz.right + '</div>' +
       '<div class="ask">' + (fw ? 'Как это по-русски?' : 'Как это ' + esc(C.askHow) + '?') + '</div>' +
       '<div class="card q">' + esc(q) +
       (fw ? '<button class="icon" data-act="say" data-id="' + x.id + '" aria-label="Послушать">🔊</button>' : '') +
@@ -286,14 +387,16 @@
       if (ok) {
         x.box = Math.min(5, (x.box || 0) + 1);
         x.right = (x.right || 0) + 1;
+        stats.right = (stats.right || 0) + 1;
         quiz.right++;
       } else {
         x.box = 0;
         x.wrong = (x.wrong || 0) + 1;
+        stats.wrong = (stats.wrong || 0) + 1;
         if (!quiz.wrongIds.includes(x.id)) quiz.wrongIds.push(x.id);
       }
       x.last = Date.now();
-      saveWords();
+      saveState();
     }
     // Ошибку повторяем ещё раз в конце (один раз).
     if (x && !ok && !quiz.retried[x.id]) {
@@ -305,27 +408,70 @@
     stopSound();
     renderQuiz();
   }
+  function finishQuiz() {
+    // Засчитываем тест один раз (а не при каждом показе итога).
+    if (quiz.done) return;
+    quiz.done = true;
+    const pct = quiz.right / quiz.first;
+    stats.tests = (stats.tests || 0) + 1;
+    stats.best = Math.max(stats.best || 0, pct);
+    if (pct === 1) stats.perfect = (stats.perfect || 0) + 1;
+    const t = today();
+    if (stats.lastDay !== t) {
+      stats.streak = daysAgo(stats.lastDay) === 1 ? (stats.streak || 0) + 1 : 1;
+      stats.lastDay = t;
+    }
+    saveState();
+    const level = pct === 1 ? 'great' : pct >= 0.7 ? 'good' : pct >= 0.4 ? 'ok' : 'try';
+    quiz.level = level;
+    playUrl('praise/' + level + '_' + (Math.random() < 0.5 ? 0 : 1) + '.mp3');
+    if (pct >= 0.7) confetti();
+  }
+  const PRAISE_TEXT = {
+    great: ['🏆', 'Отлично! Всё правильно!'],
+    good: ['🌟', 'Молодец!'],
+    ok: ['👍', 'Хорошо! Продолжай!'],
+    try: ['💪', 'Ничего, давай ещё раз!'],
+  };
   function renderResult() {
+    finishQuiz();
     const n = quiz.first;
     const r = quiz.right;
     const pct = r / n;
-    const face = pct === 1 ? '🏆' : pct >= 0.8 ? '🌟' : pct >= 0.5 ? '👍' : '💪';
-    const word = pct === 1 ? 'Отлично! Всё правильно!' : pct >= 0.8 ? 'Молодец!' : pct >= 0.5 ? 'Хорошо!' : 'Ничего, повторим ещё!';
+    const starN = pct === 1 ? 3 : pct >= 0.7 ? 2 : 1;
+    const [face, word] = PRAISE_TEXT[quiz.level];
     const wrong = quiz.wrongIds.map(byId).filter(Boolean);
+    const streak = streakNow();
     $app.innerHTML =
       header('Итог', true) +
       '<main class="result">' +
       '<div class="face">' + face + '</div>' +
+      '<div class="res-stars">' + '<span>★</span>'.repeat(starN) + '<span class="dim">★</span>'.repeat(3 - starN) + '</div>' +
       '<div class="score">' + word + '</div>' +
-      '<div class="score-num">Знал ' + r + ' из ' + n + '</div>' +
+      '<div class="score-num">Знал ' + r + ' из ' + wordsCountText(n) + '</div>' +
+      (streak > 1 ? '<div class="streak">🔥 ' + plural(streak, 'день', 'дня', 'дней') + ' подряд!</div>' : '') +
       (wrong.length
-        ? '<h2>Надо повторить:</h2><div class="wrong">' +
-          wrong.map((x) => '<div class="item"><button class="icon" data-act="say" data-id="' + x.id + '">🔊</button><div class="pair"><b>' + esc(x.w) + '</b><span>' + esc(x.t) + '</span></div></div>').join('') +
-          '</div>'
+        ? '<h2>Надо повторить:</h2><div class="wrong">' + wrong.map(itemHtml).join('') + '</div>'
         : '') +
-      '<button class="big main" data-act="quiz" data-dir="' + quiz.dir + '">▶ Ещё раз</button>' +
+      '<button class="big main" data-act="quiz" data-set="' + quiz.set + '">▶ Ещё раз</button>' +
       '<button class="big light" data-act="home">На главную</button>' +
       '</main>';
+  }
+  function confetti() {
+    const colors = ['#fec50c', '#e8474c', '#2fb36a', '#0a8fa8', '#2b4aa8', '#ff8bd0'];
+    const box = document.createElement('div');
+    box.className = 'confetti';
+    for (let i = 0; i < 70; i++) {
+      const p = document.createElement('i');
+      p.style.left = Math.random() * 100 + 'vw';
+      p.style.background = colors[i % colors.length];
+      p.style.animationDelay = Math.random() * 0.8 + 's';
+      p.style.animationDuration = 2 + Math.random() * 1.5 + 's';
+      p.style.transform = 'rotate(' + Math.random() * 360 + 'deg)';
+      box.appendChild(p);
+    }
+    document.body.appendChild(box);
+    setTimeout(() => box.remove(), 4500);
   }
 
   function go(hash) {
@@ -336,21 +482,24 @@
     stopSound();
     const h = location.hash.replace(/^#/, '');
     if (h === 'list') renderList();
+    else if (h === 'stats') renderStats();
     else if (h === 'quiz') renderQuiz();
     else renderHome();
     window.scrollTo(0, 0);
   }
 
   function childClick(b) {
-    const act = b.dataset.act;
     const id = b.dataset.id;
-    switch (act) {
+    switch (b.dataset.act) {
       case 'back': history.length > 1 ? history.back() : go('#'); break;
       case 'home': go('#'); break;
       case 'list': go('#list'); break;
+      case 'stats': go('#stats'); break;
+      case 'tab': listTab = b.dataset.tab; renderList(); break;
+      case 'dir': stats.dir = b.dataset.dir; saveState(); renderHome(); break;
       case 'refresh': toast('Проверяю…'); syncWords(); break;
       case 'say': { const x = byId(id); if (x) speakWord(x); break; }
-      case 'quiz': startQuiz(b.dataset.dir); break;
+      case 'quiz': startQuiz(b.dataset.set); break;
       case 'reveal': {
         quiz.revealed = true;
         renderQuiz();
@@ -363,7 +512,7 @@
   }
 
   function startChild() {
-    words = loadWords();
+    loadState();
     window.addEventListener('hashchange', render);
     $app.addEventListener('click', (e) => {
       const b = e.target.closest('[data-act]');
@@ -408,6 +557,13 @@
     await edRefreshStatus();
     return true;
   }
+  async function edLoadWords() {
+    try {
+      ed.words = (await fetchServerWords()).map((y) => Object.assign({ id: y.id, w: y.w, t: y.t }, y.added ? { added: y.added } : {}, y.audio ? { audio: y.audio } : {}));
+    } catch (e) {
+      ed.words = [];
+    }
+  }
 
   function renderEditor() {
     const letters = (C.extraLetters || '').split('').filter(Boolean);
@@ -432,7 +588,6 @@
       '</div>' +
       '<div class="count" id="ed-count"></div>' +
       '<div id="list-items"></div>' +
-      voiceStatusHtml() +
       '</main>';
     renderEdFormBtns();
     renderEdStatus();
@@ -450,17 +605,24 @@
     if (!el) return;
     const s = ed.status;
     let html;
-    if (!s) {
+    if (ed.sending) {
+      html = '<div class="ed-st warn"><span>⏳ Озвучиваю новые слова и отправляю на телефон… Подождите.</span></div>';
+    } else if (!s) {
       html = '<div class="ed-st warn">Нет связи с программой «Ввод слов». Запустите её значком на рабочем столе.</div>';
     } else if (!s.remote) {
       html = '<div class="ed-st warn">Слова сохраняются на компьютере. GitHub ещё не подключён — на телефон отправить пока нельзя.</div>';
     } else if (s.dirty) {
       html = '<div class="ed-st warn"><span>Есть изменения, которые ещё не на телефоне.</span>' +
-        '<button class="small main" data-act="ed-send"' + (ed.sending ? ' disabled' : '') + '>' + (ed.sending ? 'Отправляю…' : '📤 Отправить на телефон') + '</button></div>';
+        '<button class="small main" data-act="ed-send">📤 Отправить на телефон</button></div>';
     } else {
-      html = '<div class="ed-st ok">✓ Все слова отправлены. На телефоне появятся через 1–2 минуты, когда словарик открыт с интернетом.</div>';
+      html = '<div class="ed-st ok">✓ Все слова отправлены и озвучены. На телефоне появятся через 1–2 минуты, когда словарик открыт с интернетом.</div>';
     }
     el.innerHTML = html;
+  }
+  function fmtDate(s) {
+    if (!s) return '';
+    const [y, m, d] = s.split('-');
+    return d + '.' + m;
   }
   function renderEdList() {
     const f = ed.filter.trim().toLowerCase();
@@ -475,8 +637,9 @@
       .map(
         (x) =>
           '<div class="item' + (x.id === ed.editingId ? ' editing' : '') + '">' +
-          '<button class="icon" data-act="ed-say" data-id="' + x.id + '" title="Послушать">🔊</button>' +
+          '<button class="icon" data-act="ed-say" data-id="' + x.id + '" title="' + (x.audio ? 'Послушать' : 'Ещё не озвучено — озвучится при отправке') + '">' + (x.audio ? '🔊' : '🔈') + '</button>' +
           '<div class="pair"><b>' + esc(x.w) + '</b><span>' + esc(x.t) + '</span></div>' +
+          '<span class="date">' + fmtDate(x.added) + '</span>' +
           '<button class="icon" data-act="ed-edit" data-id="' + x.id + '" title="Исправить">✏️</button>' +
           '<button class="icon" data-act="ed-del" data-id="' + x.id + '" title="Удалить">🗑</button>' +
           '</div>'
@@ -507,9 +670,13 @@
     const before = JSON.stringify(ed.words);
     if (ed.editingId) {
       const x = ed.words.find((y) => y.id === ed.editingId);
-      if (x) { x.w = w; x.t = t; }
+      if (x) {
+        if (x.w !== w) delete x.audio; // слово поменялось — озвучим заново
+        x.w = w;
+        x.t = t;
+      }
     } else {
-      ed.words.push({ id: newId(), w, t });
+      ed.words.push({ id: newId(), w, t, added: today() });
     }
     if (await edPersist()) {
       toast(ed.editingId ? 'Исправлено' : 'Добавлено: ' + w + ' — ' + t);
@@ -553,6 +720,8 @@
     ed.sending = false;
     if (r.ok) toast('Отправлено на телефон ✓');
     else alert('Не получилось отправить:\n\n' + (r.msg || ''));
+    await edLoadWords(); // теперь у слов есть звук
+    renderEdList();
     edRefreshStatus();
   }
 
@@ -567,8 +736,13 @@
         case 'ed-cancel': edClearForm(); break;
         case 'ed-edit': edEdit(id); break;
         case 'ed-del': edDelete(id); break;
-        case 'ed-say': { const x = ed.words.find((y) => y.id === id); if (x) speakWord(x); break; }
-        case 'ed-send': edSend(); break;
+        case 'ed-say': {
+          const x = ed.words.find((y) => y.id === id);
+          if (x && x.audio) playUrl(x.audio);
+          else toast('Слово озвучится при отправке на телефон.');
+          break;
+        }
+        case 'ed-send': if (!ed.sending) edSend(); break;
         case 'ed-child': window.open('./?view=child', 'child-' + C.lang, 'width=420,height=840'); break;
       }
     });
@@ -577,11 +751,7 @@
       else if (e.key === 'Enter' && e.target.id === 'f-t') { e.preventDefault(); edSave(); }
       else if (e.key === 'Escape' && ed.editingId) edClearForm();
     });
-    try {
-      ed.words = (await fetchServerWords()).map((y) => ({ id: y.id, w: y.w, t: y.t, ...(y.audio ? { audio: y.audio } : {}) }));
-    } catch (e) {
-      ed.words = [];
-    }
+    await edLoadWords();
     renderEditor();
     edRefreshStatus();
   }
