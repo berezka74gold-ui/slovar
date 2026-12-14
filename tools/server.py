@@ -95,6 +95,31 @@ def voice_for(lang, wid):
     return VOICES[lang][int(hashlib.sha1(wid.encode("utf-8")).hexdigest(), 16) % 2]
 
 
+# Слово звучит два раза: сначала помедленнее, потом совсем медленно, между ними пауза.
+RATE_FIRST = "-30%"
+RATE_SECOND = "-50%"
+PAUSE_SEC = 0.7
+AUDIO_STYLE = f"two|{RATE_FIRST}|{RATE_SECOND}|{PAUSE_SEC}"  # поменяли — всё переозвучится
+
+
+def join_mp3(first, second, out):
+    """Склеивает два звука с паузой между ними (через ffmpeg)."""
+    import imageio_ffmpeg
+
+    cmd = [
+        imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+        "-i", first, "-i", second,
+        "-f", "lavfi", "-t", str(PAUSE_SEC), "-i", "anullsrc=r=24000:cl=mono",
+        "-filter_complex", "[0:a]aresample=24000,aformat=channel_layouts=mono[a];"
+                           "[1:a]aresample=24000,aformat=channel_layouts=mono[b];"
+                           "[a][2:a][b]concat=n=3:v=0:a=1[o]",
+        "-map", "[o]", "-c:a", "libmp3lame", "-b:a", "48k", "-f", "mp3", out,
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True, creationflags=NO_WINDOW)
+    if r.returncode != 0:
+        raise RuntimeError("ffmpeg: " + r.stderr.strip()[:300])
+
+
 def make_audio(lang, words):
     """Озвучивает слова, у которых ещё нет звука; лишние звуки удаляет."""
     import edge_tts
@@ -104,7 +129,7 @@ def make_audio(lang, words):
     jobs = []
     for x in words:
         v = voice_for(lang, x["id"])
-        h = hashlib.sha1((v + "|" + x["w"]).encode("utf-8")).hexdigest()[:8]
+        h = hashlib.sha1((v + "|" + x["w"] + "|" + AUDIO_STYLE).encode("utf-8")).hexdigest()[:8]
         name = f"{x['id']}-{h}.mp3"
         x["audio"] = "audio/" + name
         path = os.path.join(folder, name)
@@ -113,8 +138,16 @@ def make_audio(lang, words):
 
     async def one(sem, text, v, path):
         async with sem:
-            await edge_tts.Communicate(text, v, rate="-10%").save(path + ".part")
-            os.replace(path + ".part", path)
+            a, b = path + ".1.part", path + ".2.part"
+            try:
+                await edge_tts.Communicate(text, v, rate=RATE_FIRST).save(a)
+                await edge_tts.Communicate(text, v, rate=RATE_SECOND).save(b)
+                await asyncio.to_thread(join_mp3, a, b, path + ".part")
+                os.replace(path + ".part", path)
+            finally:
+                for f in (a, b, path + ".part"):
+                    if os.path.exists(f):
+                        os.remove(f)
 
     async def run():
         sem = asyncio.Semaphore(4)
