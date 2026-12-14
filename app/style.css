@@ -155,6 +155,29 @@ input:focus { outline: none; border-color: var(--main); }
 .st span { font-size: 14px; color: #667085; }
 .stats h2 { font-size: 19px; }
 
+/* Режимы «Тест» / «Учёба» и варианты ответа */
+.mode-switch { margin-top: -4px; }
+.mode-hint { text-align: center; color: #667085; font-size: 14px; margin: -6px 0 14px; }
+.card.small-card { padding: 24px 60px; font-size: 34px; margin-bottom: 14px; }
+.opts { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.opt {
+  background: #fff; color: #1d2433; border: 3px solid #dfe3ea;
+  border-radius: 16px; padding: 14px 12px; font-size: 24px; font-weight: 700;
+  box-shadow: 0 2px 0 rgba(0,0,0,.08); overflow-wrap: anywhere;
+}
+.opt:active { transform: translateY(2px); }
+.opt:disabled { cursor: default; }
+.opt.ok { background: #2fb36a; border-color: #2fb36a; color: #fff; animation: pop .25s; }
+.opt.bad { background: #e5534b; border-color: #e5534b; color: #fff; animation: shake .35s; }
+.opt.dim { opacity: .45; }
+@keyframes shake { 25% { transform: translateX(-8px); } 50% { transform: translateX(8px); } 75% { transform: translateX(-4px); } }
+.pick-res {
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  font-size: 22px; font-weight: 800; margin-bottom: 12px; text-align: center;
+}
+.pick-res.ok { color: #1f8a50; }
+.pick-res.bad { color: #c4372f; }
+
 /* Итог теста */
 .res-stars { font-size: 52px; color: #f5a623; letter-spacing: 6px; line-height: 1; margin: 4px 0 8px; }
 .res-stars span { display: inline-block; animation: pop .4s backwards; }

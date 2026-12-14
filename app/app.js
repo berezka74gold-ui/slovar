@@ -146,7 +146,7 @@
       d = JSON.parse(localStorage.getItem(C.storeKey) || '{}') || {};
     } catch (e) { /* пусто */ }
     words = Array.isArray(d.words) ? d.words : [];
-    stats = Object.assign({ dir: 'ru', tests: 0, best: 0, perfect: 0, right: 0, wrong: 0, streak: 0, lastDay: '' }, d.stats || {});
+    stats = Object.assign({ dir: 'ru', mode: 'pick', tests: 0, best: 0, perfect: 0, right: 0, wrong: 0, streak: 0, lastDay: '' }, d.stats || {});
   }
   function saveState() {
     localStorage.setItem(C.storeKey, JSON.stringify({ words, stats }));
@@ -211,6 +211,7 @@
   function renderHome() {
     const n = words.length;
     const dirRu = stats.dir !== 'fw';
+    const isPick = stats.mode !== 'self';
     let body;
     if (!n) {
       body =
@@ -228,6 +229,13 @@
         '<button data-act="dir" data-dir="ru" class="' + (dirRu ? 'on' : '') + '">русское → ' + esc(C.langNameShort) + '</button>' +
         '<button data-act="dir" data-dir="fw" class="' + (dirRu ? '' : 'on') + '">' + esc(C.langNameShort) + ' → русское</button>' +
         '</div>' +
+        '<div class="dir-switch mode-switch">' +
+        '<button data-act="mode" data-mode="pick" class="' + (isPick ? 'on' : '') + '">🎯 Тест</button>' +
+        '<button data-act="mode" data-mode="self" class="' + (isPick ? '' : 'on') + '">📖 Учёба</button>' +
+        '</div>' +
+        '<p class="mode-hint">' + (isPick
+          ? 'Выбери правильный ответ из пяти. Идёт в «Успехи».'
+          : 'Вспомни сам и проверь себя. Это тренировка — в «Успехи» не идёт.') + '</p>' +
         '<button class="big main" data-act="quiz" data-set="new">🆕 Новые слова<small>' + esc(nw.label) + '</small>' +
         (fresh ? '<span class="badge">Новые! ' + fresh + '</span>' : '') + '</button>' +
         '<button class="big second" data-act="quiz" data-set="all">📚 Все слова<small>' + Math.min(QUIZ_SIZE, n) + ' из ' + wordsCountText(n) + '</small></button>' +
@@ -319,6 +327,7 @@
       cell(streakNow(), 'дней подряд 🔥') +
       cell(total ? Math.round(((stats.right || 0) / total) * 100) + '%' : '—', 'правильных ответов') +
       '</div>' +
+      '<p class="hint">Считаются только ответы в режиме «🎯 Тест».</p>' +
       '<h2>Трудные слова</h2>' +
       (hard.length ? hard.map(itemHtml).join('') : '<p class="hint">Трудных слов нет. Молодец! 👍</p>') +
       '</main>';
@@ -346,8 +355,27 @@
       chosen.push(pool[i].id);
       pool.splice(i, 1);
     }
-    quiz = { set, dir: stats.dir === 'fw' ? 'fw' : 'ru', queue: chosen, pos: 0, first: n, right: 0, wrongIds: [], retried: {}, revealed: false, done: false };
+    quiz = {
+      set, dir: stats.dir === 'fw' ? 'fw' : 'ru', mode: stats.mode === 'self' ? 'self' : 'pick',
+      queue: chosen, pos: 0, first: n, right: 0, wrongIds: [], retried: {},
+      revealed: false, answered: null, opts: null, spokenPos: -1, done: false,
+    };
     go('#quiz');
+  }
+  // Варианты ответа: правильный + до 4 других слов из словаря, вперемешку.
+  function makeOptions(x) {
+    const text = (y) => (quiz.dir === 'fw' ? y.t : y.w);
+    const seen = new Set([text(x).toLowerCase()]);
+    const others = words.filter((y) => y.id !== x.id).sort(() => Math.random() - 0.5);
+    const opts = [x.id];
+    for (const y of others) {
+      if (opts.length >= 5) break;
+      const k = text(y).toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      opts.push(y.id);
+    }
+    return opts.sort(() => Math.random() - 0.5);
   }
   function renderQuiz() {
     if (!quiz) return go('#');
@@ -356,20 +384,34 @@
     if (!x) { quiz.pos++; return renderQuiz(); }
     const isRetry = quiz.pos >= quiz.first;
     const fw = quiz.dir === 'fw';
+    const pickMode = quiz.mode === 'pick';
     const q = fw ? x.w : x.t;
     const a = fw ? x.t : x.w;
     const done = Math.min(quiz.pos, quiz.first);
-    $app.innerHTML =
-      header('Тест', true) +
-      '<main class="quiz">' +
-      '<div class="progress"><div style="width:' + Math.round((done / quiz.first) * 100) + '%"></div></div>' +
-      '<div class="qnum">' + (isRetry ? 'Повторяем ошибку' : 'Слово ' + (quiz.pos + 1) + ' из ' + quiz.first) +
-      ' · ✓ ' + quiz.right + '</div>' +
-      '<div class="ask">' + (fw ? 'Как это по-русски?' : 'Как это ' + esc(C.askHow) + '?') + '</div>' +
-      '<div class="card q">' + esc(q) +
-      (fw ? '<button class="icon" data-act="say" data-id="' + x.id + '" aria-label="Послушать">🔊</button>' : '') +
-      '</div>' +
-      (quiz.revealed
+    let body;
+    if (pickMode) {
+      if (!quiz.opts) quiz.opts = makeOptions(x);
+      const ans = quiz.answered;
+      body =
+        '<div class="opts">' +
+        quiz.opts.map((id) => {
+          const y = byId(id);
+          let cls = 'opt';
+          if (ans) {
+            if (id === x.id) cls += ' ok';
+            else if (id === ans.id) cls += ' bad';
+            else cls += ' dim';
+          }
+          return '<button class="' + cls + '" data-act="pick" data-id="' + id + '"' + (ans ? ' disabled' : '') + '>' + esc(fw ? y.t : y.w) + '</button>';
+        }).join('') +
+        '</div>' +
+        (ans
+          ? '<div class="pick-res ' + (ans.ok ? 'ok' : 'bad') + '">' + (ans.ok ? '✓ Правильно!' : '✗ Правильно: ' + esc(a)) +
+            '<button class="icon" data-act="say" data-id="' + x.id + '" aria-label="Послушать">🔊</button></div>' +
+            '<button class="big main" data-act="next">Дальше →</button>'
+          : '');
+    } else {
+      body = quiz.revealed
         ? '<div class="card a">' + esc(a) +
           '<button class="icon" data-act="say" data-id="' + x.id + '" aria-label="Послушать ещё раз">🔊</button></div>' +
           '<div class="answer-btns">' +
@@ -377,51 +419,105 @@
           '<button class="big yes" data-act="ans" data-ok="1">✓ Знал</button>' +
           '</div>'
         : '<button class="big main reveal" data-act="reveal">Показать ответ</button>' +
-          '<p class="hint">Сначала скажи слово вслух, потом нажми.</p>') +
+          '<p class="hint">Сначала скажи слово вслух, потом нажми.</p>';
+    }
+    $app.innerHTML =
+      header(pickMode ? '🎯 Тест' : '📖 Учёба', true) +
+      '<main class="quiz">' +
+      '<div class="progress"><div style="width:' + Math.round((done / quiz.first) * 100) + '%"></div></div>' +
+      '<div class="qnum">' + (isRetry ? 'Повторяем ошибку' : 'Слово ' + (quiz.pos + 1) + ' из ' + quiz.first) +
+      ' · ✓ ' + quiz.right + '</div>' +
+      '<div class="ask">' + (fw ? 'Как это по-русски?' : 'Как это ' + esc(C.askHow) + '?') + '</div>' +
+      '<div class="card q' + (pickMode ? ' small-card' : '') + '">' + esc(q) +
+      (fw ? '<button class="icon" data-act="say" data-id="' + x.id + '" aria-label="Послушать">🔊</button>' : '') +
+      '</div>' +
+      body +
       '</main>';
+    // Казахское (английское) слово на карточке — сразу произносим один раз.
+    if (fw && quiz.spokenPos !== quiz.pos) {
+      quiz.spokenPos = quiz.pos;
+      speakWord(x);
+    }
   }
-  function answer(ok) {
-    const x = byId(quiz.queue[quiz.pos]);
+  // Засчитать ответ. В «Учёбе» звёзды и успехи не меняются — это тренировка.
+  function recordAnswer(x, ok) {
     const isRetry = quiz.pos >= quiz.first;
-    if (x && !isRetry) {
-      if (ok) {
-        x.box = Math.min(5, (x.box || 0) + 1);
-        x.right = (x.right || 0) + 1;
-        stats.right = (stats.right || 0) + 1;
-        quiz.right++;
-      } else {
-        x.box = 0;
-        x.wrong = (x.wrong || 0) + 1;
-        stats.wrong = (stats.wrong || 0) + 1;
-        if (!quiz.wrongIds.includes(x.id)) quiz.wrongIds.push(x.id);
+    if (!isRetry) {
+      if (ok) quiz.right++;
+      else if (!quiz.wrongIds.includes(x.id)) quiz.wrongIds.push(x.id);
+      if (quiz.mode === 'pick') {
+        if (ok) {
+          x.box = Math.min(5, (x.box || 0) + 1);
+          x.right = (x.right || 0) + 1;
+          stats.right = (stats.right || 0) + 1;
+        } else {
+          x.box = 0;
+          x.wrong = (x.wrong || 0) + 1;
+          stats.wrong = (stats.wrong || 0) + 1;
+        }
+        x.last = Date.now();
+        saveState();
       }
-      x.last = Date.now();
-      saveState();
     }
     // Ошибку повторяем ещё раз в конце (один раз).
-    if (x && !ok && !quiz.retried[x.id]) {
+    if (!ok && !quiz.retried[x.id]) {
       quiz.retried[x.id] = true;
       quiz.queue.push(x.id);
     }
+  }
+  function nextCard() {
+    clearTimeout(quiz.timer);
     quiz.pos++;
     quiz.revealed = false;
+    quiz.answered = null;
+    quiz.opts = null;
     stopSound();
     renderQuiz();
+  }
+  function answer(ok) {
+    const x = byId(quiz.queue[quiz.pos]);
+    if (x) recordAnswer(x, ok);
+    nextCard();
+  }
+  async function pickAnswer(id) {
+    if (quiz.answered) return;
+    const x = byId(quiz.queue[quiz.pos]);
+    if (!x) return;
+    const ok = id === x.id;
+    quiz.answered = { id, ok };
+    recordAnswer(x, ok);
+    renderQuiz();
+    const pos = quiz.pos;
+    const q = quiz;
+    const goNext = () => { if (quiz === q && quiz.pos === pos && quiz.answered && location.hash === '#quiz') nextCard(); };
+    if (quiz.dir === 'ru') {
+      // Произносим правильное слово; если ответ верный — дальше сами, когда слово прозвучит.
+      await speakWord(x);
+      if (ok) {
+        const a = currentAudio;
+        if (a && !a.paused && !a.ended) a.addEventListener('ended', () => (quiz.timer = setTimeout(goNext, 300)), { once: true });
+        else quiz.timer = setTimeout(goNext, 1500);
+      }
+    } else if (ok) {
+      quiz.timer = setTimeout(goNext, 1000);
+    }
   }
   function finishQuiz() {
     // Засчитываем тест один раз (а не при каждом показе итога).
     if (quiz.done) return;
     quiz.done = true;
     const pct = quiz.right / quiz.first;
-    stats.tests = (stats.tests || 0) + 1;
-    stats.best = Math.max(stats.best || 0, pct);
-    if (pct === 1) stats.perfect = (stats.perfect || 0) + 1;
-    const t = today();
-    if (stats.lastDay !== t) {
-      stats.streak = daysAgo(stats.lastDay) === 1 ? (stats.streak || 0) + 1 : 1;
-      stats.lastDay = t;
+    if (quiz.mode === 'pick') {
+      stats.tests = (stats.tests || 0) + 1;
+      stats.best = Math.max(stats.best || 0, pct);
+      if (pct === 1) stats.perfect = (stats.perfect || 0) + 1;
+      const t = today();
+      if (stats.lastDay !== t) {
+        stats.streak = daysAgo(stats.lastDay) === 1 ? (stats.streak || 0) + 1 : 1;
+        stats.lastDay = t;
+      }
+      saveState();
     }
-    saveState();
     const level = pct === 1 ? 'great' : pct >= 0.7 ? 'good' : pct >= 0.4 ? 'ok' : 'try';
     quiz.level = level;
     playUrl('praise/' + level + '_' + (Math.random() < 0.5 ? 0 : 1) + '.mp3');
@@ -449,7 +545,9 @@
       '<div class="res-stars">' + '<span>★</span>'.repeat(starN) + '<span class="dim">★</span>'.repeat(3 - starN) + '</div>' +
       '<div class="score">' + word + '</div>' +
       '<div class="score-num">Знал ' + r + ' из ' + wordsCountText(n) + '</div>' +
-      (streak > 1 ? '<div class="streak">🔥 ' + plural(streak, 'день', 'дня', 'дней') + ' подряд!</div>' : '') +
+      (quiz.mode === 'self'
+        ? '<p class="hint">Это была учёба (тренировка) — в «Успехи» не идёт. Для оценки выбери «🎯 Тест».</p>'
+        : streak > 1 ? '<div class="streak">🔥 ' + plural(streak, 'день', 'дня', 'дней') + ' подряд!</div>' : '') +
       (wrong.length
         ? '<h2>Надо повторить:</h2><div class="wrong">' + wrong.map(itemHtml).join('') + '</div>'
         : '') +
@@ -497,6 +595,9 @@
       case 'stats': go('#stats'); break;
       case 'tab': listTab = b.dataset.tab; renderList(); break;
       case 'dir': stats.dir = b.dataset.dir; saveState(); renderHome(); break;
+      case 'mode': stats.mode = b.dataset.mode; saveState(); renderHome(); break;
+      case 'pick': pickAnswer(id); break;
+      case 'next': nextCard(); break;
       case 'refresh': toast('Проверяю…'); syncWords(); break;
       case 'say': { const x = byId(id); if (x) speakWord(x); break; }
       case 'quiz': startQuiz(b.dataset.set); break;
