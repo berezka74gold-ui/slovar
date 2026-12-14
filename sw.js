@@ -1,6 +1,6 @@
 // Чтобы словарик открывался без интернета: файлы программы хранятся в телефоне
 // и тихо обновляются, когда интернет есть.
-const CACHE = 'slovarik-v3';
+const CACHE = 'slovarik-v4';
 const PRAISE = [];
 for (const d of ['kz', 'en']) for (const l of ['great', 'good', 'ok', 'try']) for (const i of [0, 1]) PRAISE.push('./' + d + '/praise/' + l + '_' + i + '.mp3');
 const FILES = [
@@ -40,18 +40,22 @@ self.addEventListener('fetch', (e) => {
   // Список слов не трогаем: он всегда берётся свежим из интернета,
   // а без интернета словарик учит слова, уже сохранённые в телефоне.
   if (url.pathname.endsWith('/words.json')) return;
+  // Звуки не меняются (у каждого своё имя) — сразу из телефона.
+  if (url.pathname.endsWith('.mp3')) {
+    e.respondWith(caches.match(req, { ignoreSearch: true }).then((hit) => hit || fetch(req)));
+    return;
+  }
+  // Программа: сначала свежая из интернета (чтобы улучшения появлялись сразу),
+  // без интернета — сохранённая в телефоне.
   e.respondWith(
-    caches.match(req, { ignoreSearch: true }).then((hit) => {
-      const net = fetch(req)
-        .then((r) => {
-          if (r.ok) {
-            const copy = r.clone();
-            caches.open(CACHE).then((c) => c.put(req, copy));
-          }
-          return r;
-        })
-        .catch(() => hit);
-      return hit || net;
-    })
+    fetch(req, { cache: 'no-cache' })
+      .then((r) => {
+        if (r.ok) {
+          const copy = r.clone();
+          caches.open(CACHE).then((c) => c.put(req, copy));
+        }
+        return r;
+      })
+      .catch(() => caches.match(req, { ignoreSearch: true }))
   );
 });
